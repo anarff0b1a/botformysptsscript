@@ -167,7 +167,6 @@ def notify_player(player_id, event_type, game="SPTS"):
     )
     return send_telegram_message(chat_id, text)
 
-# ============ КЛАВИАТУРЫ ============
 def bottom_keyboard():
     """Постоянная нижняя клавиатура — всегда видна."""
     return ReplyKeyboardMarkup(
@@ -177,7 +176,7 @@ def bottom_keyboard():
             [KeyboardButton("📖 Помощь")],
         ],
         resize_keyboard=True,
-        persistent=True,
+        is_persistent=True,
     )
 
 def main_menu_keyboard():
