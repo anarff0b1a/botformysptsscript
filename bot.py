@@ -7,11 +7,19 @@ import time
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    MessageHandler,
+    filters,
     ContextTypes,
 )
 
@@ -22,10 +30,17 @@ DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
 
+# Цены
+PRICE_FOREVER_RUB = 149
+PRICE_DAY_RUB = 15
+USD_RATE = 90  # примерный курс, можно менять
+PRICE_FOREVER_USD = round(PRICE_FOREVER_RUB / USD_RATE, 2)
+PRICE_DAY_USD = round(PRICE_DAY_RUB / USD_RATE, 2)
+
 # Часовой пояс для отображения времени (МСК = UTC+3)
 TIMEZONE_OFFSET_HOURS = 3
 
-# Heartbeat: увеличен таймаут, чтобы пережить cold start Render
+# Heartbeat
 HEARTBEAT_TIMEOUT = 60
 WATCHDOG_INTERVAL = 15
 
@@ -38,7 +53,6 @@ logger = logging.getLogger(__name__)
 # ============ ХРАНИЛИЩЕ ============
 bindings = {}
 
-# События для меню настроек (БЕЗ left_game и window_focus_released)
 ALL_EVENTS = [
     ("kicked_or_error",  "⚠️ Кик / ошибка подключения"),
     ("died",             "💀 Смерть персонажа"),
@@ -60,7 +74,6 @@ def load_bindings():
             for pid, val in raw.items():
                 if isinstance(val, dict):
                     notify = val.get("notify") or default_notify()
-                    # Чистим старые ключи, оставляем только актуальные
                     notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
                     converted[str(pid)] = {
                         "chat_id": val.get("chat_id"),
@@ -86,9 +99,7 @@ def save_bindings():
     except Exception as e:
         logger.error(f"Ошибка сохранения привязок: {e}")
 
-# ============ ВРЕМЯ ============
 def local_time_str():
-    """Возвращает время в нужном часовом поясе (МСК)."""
     now_utc = datetime.now(timezone.utc)
     local = now_utc + timedelta(hours=TIMEZONE_OFFSET_HOURS)
     return local.strftime("%H:%M:%S")
@@ -157,6 +168,18 @@ def notify_player(player_id, event_type, game="SPTS"):
     return send_telegram_message(chat_id, text)
 
 # ============ КЛАВИАТУРЫ ============
+def bottom_keyboard():
+    """Постоянная нижняя клавиатура — всегда видна."""
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("📊 Статистика"), KeyboardButton("⚙️ Настройки")],
+            [KeyboardButton("💎 Price"), KeyboardButton("💬 Разработчик")],
+            [KeyboardButton("📖 Помощь")],
+        ],
+        resize_keyboard=True,
+        persistent=True,
+    )
+
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Статистика игрока", callback_data="menu_stats")],
@@ -196,6 +219,17 @@ def choose_account_keyboard(chat_id, action):
         )])
     return InlineKeyboardMarkup(rows)
 
+# ============ ЦЕНЫ ============
+def price_text():
+    return (
+        "<b>💎 Price — SPTS Script</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"♾️ <b>Навсегда (Forever):</b> {PRICE_FOREVER_RUB} ₽ / ${PRICE_FOREVER_USD}\n"
+        f"📅 <b>1 день (1 day):</b> {PRICE_DAY_RUB} ₽ / ${PRICE_DAY_USD}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"💬 По вопросам покупки: @{DEV_USERNAME}"
+    )
+
 # ============ КОМАНДЫ ============
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -221,9 +255,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👤 <b>Ник:</b> {nick}\n"
             f"🆔 <b>Игровой ID:</b> <code>{player_id}</code>\n\n"
             f"Теперь ты будешь получать уведомления о кике/ошибке подключения и других событиях.\n"
-            f"Настроить уведомления или запросить статистику — кнопки ниже 👇",
+            f"Кнопки внизу — для быстрого доступа 👇",
             parse_mode="HTML",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=bottom_keyboard(),
         )
         logger.info(f"Привязан player_id={player_id} nick={nick} -> chat_id={chat_id}")
     else:
@@ -232,7 +266,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Чтобы получать уведомления из игры — привяжи аккаунт.\n"
             "Нажми на ссылку внутри игрового скрипта.",
             parse_mode="HTML",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=bottom_keyboard(),
         )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -244,8 +278,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /settings — настроить уведомления\n"
         "• /stats — запросить статистику игрока\n"
         "• /unlink — отвязать аккаунт\n"
-        "• /dev — связаться с разработчиком",
+        "• /dev — связаться с разработчиком\n"
+        "• /price — цены\n\n"
+        "Кнопки внизу — для быстрого доступа 👇",
         parse_mode="HTML",
+        reply_markup=bottom_keyboard(),
     )
 
 async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -260,6 +297,15 @@ async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]),
     )
 
+async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        price_text(),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)]
+        ]),
+    )
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
@@ -267,12 +313,13 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines = ["<b>✅ Привязанные аккаунты:</b>", "━━━━━━━━━━━━━━━━━━"]
         for pid, data in found:
             lines.append(f"👤 <b>{data.get('nick') or 'Unknown'}</b> — <code>{pid}</code>")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=bottom_keyboard())
     else:
         await update.message.reply_text(
             "<b>❌ Привязанных аккаунтов нет.</b>\n"
             "Нажми на ссылку в игре для привязки.",
             parse_mode="HTML",
+            reply_markup=bottom_keyboard(),
         )
 
 async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -285,11 +332,13 @@ async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"<b>✅ Отвязано аккаунтов:</b> {len(to_remove)}",
             parse_mode="HTML",
+            reply_markup=bottom_keyboard(),
         )
     else:
         await update.message.reply_text(
             "<b>❌ Нечего отвязывать.</b>",
             parse_mode="HTML",
+            reply_markup=bottom_keyboard(),
         )
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -316,6 +365,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 "<b>❌ Сначала привяжи аккаунт.</b>",
                 parse_mode="HTML",
+                reply_markup=bottom_keyboard(),
             )
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -335,6 +385,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 "<b>❌ Сначала привяжи аккаунт.</b>",
                 parse_mode="HTML",
+                reply_markup=bottom_keyboard(),
             )
 
 # ============ ЗАПРОС СТАТИСТИКИ ============
@@ -382,7 +433,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• /settings — настроить уведомления\n"
             "• /stats — запросить статистику игрока\n"
             "• /unlink — отвязать аккаунт\n"
-            "• /dev — связаться с разработчиком",
+            "• /dev — связаться с разработчиком\n"
+            "• /price — цены",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ Назад", callback_data="menu_main")]
@@ -476,6 +528,20 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(reply_markup=settings_keyboard(pid))
         return
 
+# ============ ОБРАБОТКА НИЖНИХ КНОПОК ============
+async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    if text == "📊 Статистика":
+        await stats_command(update, context)
+    elif text == "⚙️ Настройки":
+        await settings_command(update, context)
+    elif text == "💎 Price":
+        await price_command(update, context)
+    elif text == "💬 Разработчик":
+        await dev_command(update, context)
+    elif text == "📖 Помощь":
+        await help_command(update, context)
+
 # ============ FLASK ============
 app = Flask(__name__)
 
@@ -515,7 +581,6 @@ def heartbeat():
         if req["player_id"] == player_id:
             pending.append(req_id)
 
-    # Обновляем ник, если клиент его прислал (на случай если старый был Unknown)
     nick = data.get("nick")
     if nick and player_id in bindings:
         if bindings[player_id].get("nick") in (None, "", "Unknown"):
@@ -566,7 +631,6 @@ def event():
     if player_id not in bindings:
         return jsonify({"error": "player not bound"}), 404
 
-    # left_game и window_focus_released больше не считаем выходом — игнорируем
     if event_type in ("left_game", "window_focus_released"):
         return jsonify({"ok": True, "skipped": "ignored"}), 200
 
@@ -595,7 +659,6 @@ def watchdog_loop():
                             f"Watchdog: player_id={player_id} пропал "
                             f"(last seen {now - ts:.1f}s ago, timeout={HEARTBEAT_TIMEOUT}s) — уведомление не шлём"
                         )
-                        # notify_player(player_id, "left_game")  # отключено: left_game не детектится
         except Exception as e:
             logger.error(f"Ошибка watchdog: {e}")
 
@@ -624,6 +687,9 @@ if __name__ == "__main__":
         application.add_handler(CommandHandler("stats", stats_command))
         application.add_handler(CommandHandler("unlink", unlink_command))
         application.add_handler(CommandHandler("dev", dev_command))
+        application.add_handler(CommandHandler("price", price_command))
         application.add_handler(CallbackQueryHandler(button_callback))
+        # Нижние кнопки — обрабатываем текстовые сообщения
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bottom_buttons_handler))
         logger.info("Telegram бот запущен (polling)...")
         application.run_polling(allowed_updates=Update.ALL_TYPES)
