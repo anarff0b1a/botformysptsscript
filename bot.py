@@ -5,6 +5,7 @@ import threading
 import logging
 import time
 import urllib.request
+from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -21,8 +22,12 @@ DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
 
-HEARTBEAT_TIMEOUT = 30
-WATCHDOG_INTERVAL = 10
+# Часовой пояс для отображения времени (МСК = UTC+3)
+TIMEZONE_OFFSET_HOURS = 3
+
+# Heartbeat: увеличен таймаут, чтобы пережить cold start Render
+HEARTBEAT_TIMEOUT = 60   # секунд без пинга => считаем "вышел"
+WATCHDOG_INTERVAL = 15   # как часто проверять
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -33,15 +38,14 @@ logger = logging.getLogger(__name__)
 # ============ ХРАНИЛИЩЕ ============
 bindings = {}
 
+# События для меню настроек (БЕЗ window_focus_released)
 ALL_EVENTS = [
-    ("left_game",             "🚪 Выход из игры"),
-    ("window_focus_released", "🪟 Потеря фокуса окна"),
-    ("died",                  "💀 Смерть персонажа"),
-    ("kicked_or_error",       "⚠️ Кик / ошибка"),
-    ("teleport_started",      "🌀 Телепортация"),
+    ("left_game",        "🚪 Выход из игры"),
+    ("died",             "💀 Смерть персонажа"),
+    ("kicked_or_error",  "⚠️ Кик / ошибка"),
+    ("teleport_started", "🌀 Телепортация"),
 ]
 
-# pending-запросы статистики: request_id -> {chat_id, player_id, ts}
 pending_stat_requests = {}
 
 def default_notify():
@@ -57,8 +61,8 @@ def load_bindings():
             for pid, val in raw.items():
                 if isinstance(val, dict):
                     notify = val.get("notify") or default_notify()
-                    for ev, _ in ALL_EVENTS:
-                        notify.setdefault(ev, True)
+                    # Чистим старые ключи, оставляем только актуальные
+                    notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
                     converted[str(pid)] = {
                         "chat_id": val.get("chat_id"),
                         "nick": val.get("nick", "Unknown"),
@@ -83,6 +87,13 @@ def save_bindings():
     except Exception as e:
         logger.error(f"Ошибка сохранения привязок: {e}")
 
+# ============ ВРЕМЯ ============
+def local_time_str():
+    """Возвращает время в нужном часовом поясе (МСК)."""
+    now_utc = datetime.now(timezone.utc)
+    local = now_utc + timedelta(hours=TIMEZONE_OFFSET_HOURS)
+    return local.strftime("%H:%M:%S")
+
 # ============ HEARTBEAT ============
 last_seen = {}
 online = {}
@@ -90,12 +101,11 @@ left_notified = set()
 
 # ============ СОБЫТИЯ ============
 EVENT_META = {
-    "left_game":             ("🚪", "Выход из игры"),
-    "window_focus_released": ("🪟", "Потеря фокуса окна"),
-    "died":                  ("💀", "Персонаж погиб"),
-    "kicked_or_error":       ("⚠️", "Кик / ошибка подключения"),
-    "teleport_started":      ("🌀", "Началась телепортация"),
-    "unknown":               ("❔", "Неизвестное событие"),
+    "left_game":        ("🚪", "Выход из игры"),
+    "died":             ("💀", "Персонаж погиб"),
+    "kicked_or_error":  ("⚠️", "Кик / ошибка подключения"),
+    "teleport_started": ("🌀", "Началась телепортация"),
+    "unknown":          ("❔", "Неизвестное событие"),
 }
 
 def humanize_event(event_type: str):
@@ -144,7 +154,7 @@ def notify_player(player_id, event_type, game="SPTS"):
         f"🎮 <b>Игра:</b> {game}\n"
         f"👤 <b>Ник:</b> {nick}\n"
         f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
-        f"🕒 <b>Время:</b> {time.strftime('%H:%M:%S')}"
+        f"🕒 <b>Время:</b> {local_time_str()}"
     )
     return send_telegram_message(chat_id, text)
 
@@ -337,9 +347,6 @@ async def request_stats(chat_id, player_id, message_obj):
         "player_id": player_id,
         "ts": time.time(),
     }
-    # Отправляем запрос клиенту через heartbeat-ответ? Нет — клиент сам поллит /stat_poll
-    # Но проще: клиент шлёт heartbeat, в ответе получает pending_requests
-    # Показываем пользователю, что запрос отправлен
     await message_obj.reply_text(
         f"<b>⏳ Запрос отправлен...</b>\n"
         f"Ждём ответа от игрока <code>{player_id}</code>.\n"
@@ -350,10 +357,10 @@ async def request_stats(chat_id, player_id, message_obj):
 def expire_stat_requests():
     now = time.time()
     for req_id in list(pending_stat_requests.keys()):
-        if now - pending_stat_requests[req_id]["ts"] > 60:
+        if now - pending_stat_requests[req_id]["ts"] > 90:
             del pending_stat_requests[req_id]
 
-# ============ CALLBACK-КНОПКИ ============
+# ============ CALLBACK ============
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -504,12 +511,19 @@ def heartbeat():
         left_notified.discard(player_id)
         logger.info(f"Heartbeat: player_id={player_id} снова онлайн")
 
-    # Проверяем, есть ли pending-запрос статистики для этого игрока
     pending = []
     expire_stat_requests()
     for req_id, req in list(pending_stat_requests.items()):
         if req["player_id"] == player_id:
             pending.append(req_id)
+
+    # Обновляем ник, если клиент его прислал (на случай если старый был Unknown)
+    nick = data.get("nick")
+    if nick and player_id in bindings:
+        if bindings[player_id].get("nick") in (None, "", "Unknown"):
+            bindings[player_id]["nick"] = nick
+            save_bindings()
+            logger.info(f"Обновлён ник для player_id={player_id}: {nick}")
 
     return jsonify({"ok": True, "pending_stats": pending}), 200
 
@@ -537,7 +551,7 @@ def stat_response():
         f"💪 <b>Fist Strength (FS):</b> <code>{fs}</code>\n"
         f"🛡️ <b>Body Toughness (BT):</b> <code>{bt}</code>\n"
         f"🔮 <b>Psychic Power (PP):</b> <code>{pp}</code>\n"
-        f"🕒 <b>Время:</b> {time.strftime('%H:%M:%S')}"
+        f"🕒 <b>Время:</b> {local_time_str()}"
     )
     send_telegram_message(chat_id, text)
     return jsonify({"ok": True}), 200
@@ -554,7 +568,11 @@ def event():
     if player_id not in bindings:
         return jsonify({"error": "player not bound"}), 404
 
-    if event_type in ("left_game", "window_focus_released"):
+    # window_focus_released больше не считаем выходом — игнорируем
+    if event_type == "window_focus_released":
+        return jsonify({"ok": True, "skipped": "ignored"}), 200
+
+    if event_type == "left_game":
         if player_id in left_notified:
             return jsonify({"ok": True, "skipped": "duplicate"}), 200
         left_notified.add(player_id)
@@ -581,7 +599,10 @@ def watchdog_loop():
                     online[player_id] = False
                     if player_id not in left_notified:
                         left_notified.add(player_id)
-                        logger.info(f"Watchdog: player_id={player_id} пропал (timeout)")
+                        logger.info(
+                            f"Watchdog: player_id={player_id} пропал "
+                            f"(last seen {now - ts:.1f}s ago, timeout={HEARTBEAT_TIMEOUT}s)"
+                        )
                         notify_player(player_id, "left_game")
         except Exception as e:
             logger.error(f"Ошибка watchdog: {e}")
