@@ -8,7 +8,7 @@ from flask import Flask, request, jsonify
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-# ============ 设置 ============
+# ============ НАСТРОЙКИ ============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 PORT = int(os.environ.get("PORT", 10000))
 DATA_FILE = "bindings.json"
@@ -19,8 +19,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ============ 绑定存储 ============
-# 格式: { "player_id": chat_id }
+# ============ ХРАНИЛИЩЕ ПРИВЯЗОК ============
 bindings = {}
 
 def load_bindings():
@@ -29,9 +28,9 @@ def load_bindings():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 bindings = json.load(f)
-            logger.info(f"Loaded bindings: {len(bindings)}")
+            logger.info(f"Загружено привязок: {len(bindings)}")
         except Exception as e:
-            logger.error(f"Failed to load bindings: {e}")
+            logger.error(f"Ошибка загрузки привязок: {e}")
             bindings = {}
 
 def save_bindings():
@@ -39,9 +38,9 @@ def save_bindings():
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(bindings, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error(f"Failed to save bindings: {e}")
+        logger.error(f"Ошибка сохранения привязок: {e}")
 
-# ============ Telegram Bot ============
+# ============ TELEGRAM БОТ ============
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     args = context.args
@@ -51,23 +50,23 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bindings[player_id] = chat_id
         save_bindings()
         await update.message.reply_text(
-            f"✅ Binding successful!\n"
-            f"Your player ID: {player_id}\n"
-            f"You will now receive kick/exit notifications."
+            f"✅ Привязка успешна!\n"
+            f"Твой игровой ID: {player_id}\n"
+            f"Теперь ты будешь получать уведомления о кике/выходе."
         )
-        logger.info(f"Bound player_id={player_id} -> chat_id={chat_id}")
+        logger.info(f"Привязан player_id={player_id} -> chat_id={chat_id}")
     else:
         await update.message.reply_text(
-            "👋 Hello! To bind your account, click the link inside the game script.\n"
-            "Link format: https://t.me/your_bot?start=player_12345"
+            "👋 Привет! Чтобы привязать аккаунт, нажми на ссылку внутри игрового скрипта.\n"
+            "Ссылка имеет вид: https://t.me/твой_бот?start=player_12345"
         )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📖 Help:\n"
-        "• Click the link in game to bind\n"
-        "• /status — check binding status\n"
-        "• /unlink — unbind account"
+        "📖 Помощь:\n"
+        "• Нажми на ссылку в игре — произойдёт привязка\n"
+        "• /status — проверить статус привязки\n"
+        "• /unlink — отвязать аккаунт"
     )
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -75,12 +74,12 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     found = [pid for pid, cid in bindings.items() if cid == chat_id]
     if found:
         await update.message.reply_text(
-            f"✅ Bound player IDs: {', '.join(found)}"
+            f"✅ Привязанные игровые ID: {', '.join(found)}"
         )
     else:
         await update.message.reply_text(
-            "❌ No bound accounts yet.\n"
-            "Click the link in game to bind."
+            "❌ У тебя пока нет привязанных аккаунтов.\n"
+            "Нажми на ссылку в игре для привязки."
         )
 
 async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -91,12 +90,12 @@ async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if to_remove:
         save_bindings()
         await update.message.reply_text(
-            f"✅ Unbound {len(to_remove)} account(s)."
+            f"✅ Отвязано аккаунтов: {len(to_remove)}"
         )
     else:
-        await update.message.reply_text("❌ Nothing to unbind.")
+        await update.message.reply_text("❌ Нечего отвязывать.")
 
-# ============ Flask 服务器 ============
+# ============ FLASK СЕРВЕР ============
 app = Flask(__name__)
 
 @app.route("/")
@@ -128,7 +127,7 @@ def event():
     if not chat_id:
         return jsonify({"error": "player not bound"}), 404
 
-    text = f"🔔 Event in {game}\nType: {event_type}\nPlayer ID: {player_id}"
+    text = f"🔔 Событие в игре {game}\nТип: {event_type}\nИгровой ID: {player_id}"
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
         payload = json.dumps({
@@ -141,34 +140,36 @@ def event():
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
-        logger.info(f"Notification sent chat_id={chat_id} event={event_type}")
+        logger.info(f"Уведомление отправлено chat_id={chat_id} event={event_type}")
         return jsonify({"ok": True}), 200
     except Exception as e:
-        logger.error(f"Failed to send notification: {e}")
+        logger.error(f"Ошибка отправки уведомления: {e}")
         return jsonify({"error": str(e)}), 500
 
-# ============ 启动 ============
-def run_bot():
-    """在独立线程中启动 Telegram 机器人（polling 模式）。"""
-    if not TELEGRAM_TOKEN:
-        logger.error("TELEGRAM_TOKEN is not set! Add it in Render Environment.")
-        return
+# ============ ЗАПУСК FLASK В ФОНЕ ============
+def run_flask():
+    logger.info(f"Flask сервер запущен на порту {PORT}")
+    app.run(host="0.0.0.0", port=PORT, use_reloader=False)
 
-    # 关键修复：Python 3.14 不会自动为子线程创建事件循环
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    application = Application.builder().token(TELEGRAM_TOKEN).build()
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("status", status_command))
-    application.add_handler(CommandHandler("unlink", unlink_command))
-    logger.info("Telegram bot started (polling)...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
-
+# ============ ГЛАВНЫЙ ЗАПУСК ============
 if __name__ == "__main__":
     load_bindings()
-    bot_thread = threading.Thread(target=run_bot, daemon=True)
-    bot_thread.start()
-    logger.info(f"Flask server started on port {PORT}")
-    app.run(host="0.0.0.0", port=PORT)
+
+    # Flask в фоновом потоке
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+
+    # Telegram-бот в ГЛАВНОМ потоке (run_polling требует главный поток)
+    if not TELEGRAM_TOKEN:
+        logger.error("TELEGRAM_TOKEN не задан! Установи переменную окружения.")
+    else:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        application = Application.builder().token(TELEGRAM_TOKEN).build()
+        application.add_handler(CommandHandler("start", start_command))
+        application.add_handler(CommandHandler("help", help_command))
+        application.add_handler(CommandHandler("status", status_command))
+        application.add_handler(CommandHandler("unlink", unlink_command))
+        logger.info("Telegram бот запущен (polling)...")
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
