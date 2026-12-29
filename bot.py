@@ -15,19 +15,16 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# ============ НАСТРОЙКИ ============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 PORT = int(os.environ.get("PORT", 10000))
 DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
 
-# Часовой пояс для отображения времени (МСК = UTC+3)
 TIMEZONE_OFFSET_HOURS = 3
 
-# Heartbeat: увеличен таймаут, чтобы пережить cold start Render
-HEARTBEAT_TIMEOUT = 60   # секунд без пинга => считаем "вышел"
-WATCHDOG_INTERVAL = 15   # как часто проверять
+HEARTBEAT_TIMEOUT = 60   
+WATCHDOG_INTERVAL = 15   
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -35,14 +32,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ============ ХРАНИЛИЩЕ ============
 bindings = {}
 
-# События для меню настроек (БЕЗ window_focus_released)
 ALL_EVENTS = [
-    ("left_game",        "🚪 Выход из игры"),
+    ("kicked_or_error",  "🚪 Выход из игры"),
     ("died",             "💀 Смерть персонажа"),
-    ("kicked_or_error",  "⚠️ Кик / ошибка"),
     ("teleport_started", "🌀 Телепортация"),
 ]
 
@@ -87,23 +81,19 @@ def save_bindings():
     except Exception as e:
         logger.error(f"Ошибка сохранения привязок: {e}")
 
-# ============ ВРЕМЯ ============
 def local_time_str():
     """Возвращает время в нужном часовом поясе (МСК)."""
     now_utc = datetime.now(timezone.utc)
     local = now_utc + timedelta(hours=TIMEZONE_OFFSET_HOURS)
     return local.strftime("%H:%M:%S")
 
-# ============ HEARTBEAT ============
 last_seen = {}
 online = {}
 left_notified = set()
 
-# ============ СОБЫТИЯ ============
 EVENT_META = {
-    "left_game":        ("🚪", "Выход из игры"),
+    "kicked_or_error":  ("🚪", "Выход из игры"),
     "died":             ("💀", "Персонаж погиб"),
-    "kicked_or_error":  ("⚠️", "Кик / ошибка подключения"),
     "teleport_started": ("🌀", "Началась телепортация"),
     "unknown":          ("❔", "Неизвестное событие"),
 }
@@ -572,11 +562,8 @@ def event():
     if event_type == "window_focus_released":
         return jsonify({"ok": True, "skipped": "ignored"}), 200
 
-    if event_type == "left_game":
-        if player_id in left_notified:
-            return jsonify({"ok": True, "skipped": "duplicate"}), 200
-        left_notified.add(player_id)
-        online[player_id] = False
+if event_type in ("left_game", "window_focus_released"):
+    return jsonify({"ok": True, "skipped": "ignored"}), 200
 
     ok = notify_player(player_id, event_type, game)
     if ok:
@@ -595,15 +582,12 @@ def watchdog_loop():
             for player_id, ts in list(last_seen.items()):
                 if not online.get(player_id, False):
                     continue
-                if now - ts > HEARTBEAT_TIMEOUT:
-                    online[player_id] = False
-                    if player_id not in left_notified:
-                        left_notified.add(player_id)
-                        logger.info(
-                            f"Watchdog: player_id={player_id} пропал "
-                            f"(last seen {now - ts:.1f}s ago, timeout={HEARTBEAT_TIMEOUT}s)"
-                        )
-                        notify_player(player_id, "left_game")
+if now - ts > HEARTBEAT_TIMEOUT:
+    online[player_id] = False
+    if player_id not in left_notified:
+        left_notified.add(player_id)
+        logger.info(f"Watchdog: player_id={player_id} пропал (timeout) — уведомление не шлём")
+        # notify_player(player_id, "left_game")  # отключено: left_game не детектится
         except Exception as e:
             logger.error(f"Ошибка watchdog: {e}")
 
