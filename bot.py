@@ -253,7 +253,7 @@ def main_menu_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Статистика игрока", callback_data="menu_stats")],
         [InlineKeyboardButton("⚙️ Настройки уведомлений", callback_data="menu_settings")],
-        [InlineKeyboardButton("💳 Купить / Price", callback_data="menu_pay")],
+        [InlineKeyboardButton("💳 Оплата картой / FunPay", callback_data="menu_pay")],
         [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         [InlineKeyboardButton("📖 Помощь", callback_data="menu_help")],
     ])
