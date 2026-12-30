@@ -14,12 +14,14 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     KeyboardButton,
+    LabeledPrice,
 )
 from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
+    PreCheckoutQueryHandler,
     filters,
     ContextTypes,
 )
@@ -29,7 +31,7 @@ PORT = int(os.environ.get("PORT", 10000))
 DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "6797419558"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 FUNPAY_URL = os.environ.get("FUNPAY_URL", "https://funpay.com/lots/offer?id=81731744")
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "2200153625177960")
@@ -38,12 +40,14 @@ CARD_BANK = os.environ.get("CARD_BANK", "Альфа-Банк")
 
 PRICE_FOREVER_RUB = 149
 PRICE_DAY_RUB = 15
+STAR_TO_RUB = 1.5
 USD_RATE = 90
+USD_RATE_CACHE = {"rate": USD_RATE, "ts": 0}
+USD_RATE_TTL = 3600
 PRICE_FOREVER_USD = round(PRICE_FOREVER_RUB / USD_RATE, 2)
 PRICE_DAY_USD = round(PRICE_DAY_RUB / USD_RATE, 2)
 
 TIMEZONE_OFFSET_HOURS = 3
-
 HEARTBEAT_TIMEOUT = 60
 WATCHDOG_INTERVAL = 15
 CACHE_TTL = 5
@@ -89,6 +93,44 @@ def _safe_int(val, default=0):
     except (TypeError, ValueError):
         return default
 
+def update_usd_rate(force=False):
+    global USD_RATE, PRICE_FOREVER_USD, PRICE_DAY_USD
+    now = time.time()
+    if not force and now - USD_RATE_CACHE["ts"] < USD_RATE_TTL:
+        USD_RATE = USD_RATE_CACHE["rate"]
+        PRICE_FOREVER_USD = round(PRICE_FOREVER_RUB / USD_RATE, 2)
+        PRICE_DAY_USD = round(PRICE_DAY_RUB / USD_RATE, 2)
+        return USD_RATE
+    try:
+        req = urllib.request.Request(
+            "https://api.exchangerate-api.com/v4/latest/USD",
+            headers={"User-Agent": "SPTS-Bot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read())
+        rub = data.get("rates", {}).get("RUB")
+        if rub and rub > 0:
+            USD_RATE = round(float(rub), 2)
+            USD_RATE_CACHE["rate"] = USD_RATE
+            USD_RATE_CACHE["ts"] = now
+            PRICE_FOREVER_USD = round(PRICE_FOREVER_RUB / USD_RATE, 2)
+            PRICE_DAY_USD = round(PRICE_DAY_RUB / USD_RATE, 2)
+            logger.info(f"USD rate updated: {USD_RATE}")
+    except Exception as e:
+        logger.warning(f"USD rate fetch failed: {e}")
+    return USD_RATE
+
+def stars_for_rub(rub: int) -> int:
+    return max(1, int(round(rub / STAR_TO_RUB)))
+
+def calc_day_price(days: int):
+    days = max(1, int(days))
+    rub = PRICE_DAY_RUB * days
+    rate = update_usd_rate()
+    usd = round(rub / rate, 2)
+    stars = stars_for_rub(rub)
+    return rub, usd, stars, days
+
 UPSTASH_URL = (
     os.environ.get("UPSTASH_URL")
     or os.environ.get("UPSTASH_REDIS_REST_URL")
@@ -121,12 +163,14 @@ def load_bindings():
     if raw and raw.get("result"):
         try:
             data = json.loads(raw["result"])
-            if isinstance(data, dict):
+            if isinstance(data, dict) and ("bindings" in data or "banned" in data or "orders" in data):
                 bindings = data.get("bindings", {}) or {}
                 banned = set(data.get("banned", []) or [])
                 orders = data.get("orders", {}) or {}
             else:
-                bindings = data
+                bindings = data if isinstance(data, dict) else {}
+                banned = set()
+                orders = {}
             logger.info(
                 f"Загружено из Redis: bindings={len(bindings)} banned={len(banned)} orders={len(orders)}"
             )
@@ -249,11 +293,24 @@ def bottom_keyboard():
         is_persistent=True,
     )
 
+def admin_keyboard():
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("🛠 Админ-панель"), KeyboardButton("📋 Аккаунты")],
+            [KeyboardButton("🧾 Заказы"), KeyboardButton("👥 Онлайн")],
+            [KeyboardButton("📊 Статистика"), KeyboardButton("⚙️ Настройки")],
+            [KeyboardButton("💎 Price"), KeyboardButton("💬 Разработчик")],
+            [KeyboardButton("📖 Помощь")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Статистика игрока", callback_data="menu_stats")],
         [InlineKeyboardButton("⚙️ Настройки уведомлений", callback_data="menu_settings")],
-        [InlineKeyboardButton("💳 Оплата картой / FunPay", callback_data="menu_pay")],
+        [InlineKeyboardButton("💳 Оплата", callback_data="menu_pay")],
         [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         [InlineKeyboardButton("📖 Помощь", callback_data="menu_help")],
     ])
@@ -290,13 +347,20 @@ def choose_account_keyboard(chat_id, action):
     return InlineKeyboardMarkup(rows)
 
 def price_text():
+    rate = update_usd_rate()
+    f_usd = round(PRICE_FOREVER_RUB / rate, 2)
+    d_usd = round(PRICE_DAY_RUB / rate, 2)
+    d2_usd = round(PRICE_DAY_RUB * 2 / rate, 2)
     return (
         "<b>💎 Price — SPTS Script</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"♾️ <b>Навсегда (Forever):</b> {PRICE_FOREVER_RUB} ₽ / ${PRICE_FOREVER_USD}\n"
-        f"📅 <b>1 день (1 day):</b> {PRICE_DAY_RUB} ₽ / ${PRICE_DAY_USD}\n"
+        f"♾️ <b>Навсегда:</b> {PRICE_FOREVER_RUB} ₽ / ${f_usd}\n"
+        f"📅 <b>1 день:</b> {PRICE_DAY_RUB} ₽ / ${d_usd}\n"
+        f"📅 <b>N дней:</b> {PRICE_DAY_RUB} ₽ × N (пример 2 дня: {PRICE_DAY_RUB * 2} ₽ / ${d2_usd})\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"💬 По вопросам покупки: @{DEV_USERNAME}"
+        f"⭐ <b>Stars:</b> 1 ₽ ≈ {STAR_TO_RUB:.2f} ⭐\n"
+        f"💵 <b>Курс:</b> 1 $ = {rate} ₽\n"
+        f"💬 По вопросам: @{DEV_USERNAME}"
     )
 
 _order_seq = 0
@@ -309,6 +373,7 @@ def new_order_id():
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     args = context.args
+    kb = admin_keyboard() if is_admin(chat_id) else bottom_keyboard()
 
     if args and args[0].startswith("player_"):
         raw = args[0].replace("player_", "", 1)
@@ -335,7 +400,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Теперь ты будешь получать уведомления о кике/ошибке подключения и других событиях.\n"
             f"Кнопки внизу — для быстрого доступа 👇",
             parse_mode="HTML",
-            reply_markup=bottom_keyboard(),
+            reply_markup=kb,
         )
         logger.info(f"Привязан player_id={player_id} nick={nick} -> chat_id={chat_id}")
     else:
@@ -344,10 +409,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Чтобы получать уведомления из игры — привяжи аккаунт.\n"
             "Нажми на ссылку внутри игрового скрипта.",
             parse_mode="HTML",
-            reply_markup=bottom_keyboard(),
+            reply_markup=kb,
         )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    kb = admin_keyboard() if is_admin(chat_id) else bottom_keyboard()
     await update.message.reply_text(
         "<b>📖 Помощь</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -360,7 +427,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /price — цены\n\n"
         "Кнопки внизу — для быстрого доступа 👇",
         parse_mode="HTML",
-        reply_markup=bottom_keyboard(),
+        reply_markup=kb,
     )
 
 async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -376,18 +443,20 @@ async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    kb = admin_keyboard() if is_admin(chat_id) else bottom_keyboard()
     await update.message.reply_text(
         price_text(),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("💳 Купить / Price", callback_data="menu_pay")],
-            [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
+            [InlineKeyboardButton("Оплата", callback_data="menu_pay")],
             [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         ]),
     )
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    kb = admin_keyboard() if is_admin(chat_id) else bottom_keyboard()
     if is_admin(chat_id):
         lines = ["<b>📋 Все привязанные аккаунты (админ)</b>", "━━━━━━━━━━━━━━━━━━"]
         if not bindings:
@@ -398,28 +467,25 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 online_mark = "🟢" if online.get(pid) else "⚪"
                 ban_mark = " 🚫" if pid in banned else ""
                 lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
-        await update.message.reply_text(
-            "\n".join(lines),
-            parse_mode="HTML",
-            reply_markup=bottom_keyboard(),
-        )
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
         return
     found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
     if found:
         lines = ["<b>✅ Привязанные аккаунты:</b>", "━━━━━━━━━━━━━━━━━━"]
         for pid, data in found:
             lines.append(f"👤 <b>{data.get('nick') or 'Unknown'}</b> — <code>{pid}</code>")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=bottom_keyboard())
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
     else:
         await update.message.reply_text(
             "<b>❌ Привязанных аккаунтов нет.</b>\n"
             "Нажми на ссылку в игре для привязки.",
             parse_mode="HTML",
-            reply_markup=bottom_keyboard(),
+            reply_markup=kb,
         )
 
 async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    kb = admin_keyboard() if is_admin(chat_id) else bottom_keyboard()
     to_remove = [pid for pid, data in bindings.items() if data.get("chat_id") == chat_id]
     for pid in to_remove:
         del bindings[pid]
@@ -431,13 +497,13 @@ async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"<b>✅ Отвязано аккаунтов:</b> {len(to_remove)}",
             parse_mode="HTML",
-            reply_markup=bottom_keyboard(),
+            reply_markup=kb,
         )
     else:
         await update.message.reply_text(
             "<b>❌ Нечего отвязывать.</b>",
             parse_mode="HTML",
-            reply_markup=bottom_keyboard(),
+            reply_markup=kb,
         )
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -464,7 +530,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 "<b>❌ Сначала привяжи аккаунт.</b>",
                 parse_mode="HTML",
-                reply_markup=bottom_keyboard(),
+                reply_markup=admin_keyboard() if is_admin(chat_id) else bottom_keyboard(),
             )
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -484,7 +550,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 "<b>❌ Сначала привяжи аккаунт.</b>",
                 parse_mode="HTML",
-                reply_markup=bottom_keyboard(),
+                reply_markup=admin_keyboard() if is_admin(chat_id) else bottom_keyboard(),
             )
 
 async def request_stats(chat_id, player_id, message_obj):
@@ -507,16 +573,20 @@ def expire_stat_requests():
         if now - pending_stat_requests[req_id]["ts"] > 90:
             del pending_stat_requests[req_id]
 
-async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan: str = "forever", days: int = 1):
     chat_id = update.effective_chat.id
     user = update.effective_user
-    args = context.args or []
-    plan = args[0].lower() if args else "forever"
-    if plan not in ("forever", "day"):
-        plan = "forever"
-    price = PRICE_FOREVER_RUB if plan == "forever" else PRICE_DAY_RUB
-    price_usd = PRICE_FOREVER_USD if plan == "forever" else PRICE_DAY_USD
-    plan_label = "♾️ Навсегда" if plan == "forever" else "📅 1 день"
+    if plan == "forever":
+        price = PRICE_FOREVER_RUB
+        rate = update_usd_rate()
+        price_usd = round(price / rate, 2)
+        price_stars = stars_for_rub(price)
+        plan_label = "♾️ Навсегда"
+        days_val = 0
+    else:
+        price, price_usd, price_stars, days = calc_day_price(days)
+        plan_label = f"📅 {days} дн."
+        days_val = days
 
     player_id = "unknown"
     nick = "Unknown"
@@ -533,9 +603,11 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "username": user.username or "",
         "player_id": player_id,
         "nick": nick,
-        "plan": plan,
+        "plan": plan if plan == "forever" else f"day_{days}",
+        "days": days_val,
         "price_rub": price,
         "price_usd": price_usd,
+        "price_stars": price_stars,
         "status": "pending",
         "ts": time.time(),
     }
@@ -547,13 +619,14 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
         f"📦 <b>План:</b> {plan_label}\n"
         f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
+        f"⭐ <b>Stars:</b> {price_stars}\n"
         f"👤 <b>Ник:</b> {nick}\n"
         f"🆔 <b>ID:</b> <code>{player_id}</code>\n\n"
-        f"Переведи сумму и пришли чек разработчику @{DEV_USERNAME}.\n"
-        f"После проверки заказ будет подтверждён.",
+        f"Выбери способ оплаты:",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("💳 Показать реквизиты", callback_data=f"order_pay:{oid}")],
+            [InlineKeyboardButton("💳 Карта", callback_data=f"order_pay:{oid}")],
+            [InlineKeyboardButton("⭐ Stars", callback_data=f"stars_buy:{oid}")],
             [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
         ]),
     )
@@ -564,7 +637,7 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"━━━━━━━━━━━━━━━━━━\n"
             f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
             f"📦 <b>План:</b> {plan_label}\n"
-            f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
+            f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd} / {price_stars} ⭐\n"
             f"👤 <b>Ник:</b> {nick}\n"
             f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
             f"💬 <b>Chat ID:</b> <code>{chat_id}</code>\n"
@@ -588,10 +661,16 @@ async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(chat_id):
         await update.message.reply_text("❌ Команда только для администратора.")
         return
-    await create_order(update, context)
+    args = context.args or []
+    plan = args[0].lower() if args else "forever"
+    days = 1
+    if len(args) > 1 and args[1].isdigit():
+        days = int(args[1])
+    await create_order(update, context, plan="forever" if plan == "forever" else "day", days=days)
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["reply_to"] = None
+    context.user_data["await_days"] = False
     await update.message.reply_text("Отменено.")
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -599,7 +678,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(chat_id):
         await update.message.reply_text("❌ Команда только для администратора.")
         return
-    lines = [f"<b>🛠 Админ-панель</b>", "━━━━━━━━━━━━━━━━━━"]
+    lines = ["<b>🛠 Админ-панель</b>", "━━━━━━━━━━━━━━━━━━"]
     lines.append(f"👥 <b>Привязано:</b> {len(bindings)}")
     lines.append(f"🚫 <b>Забанено:</b> {len(banned)}")
     lines.append(f"🧾 <b>Заказов:</b> {len(orders)}")
@@ -622,6 +701,60 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]),
     )
 
+async def admin_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        return
+    if not bindings:
+        await update.message.reply_text("Нет привязанных аккаунтов.")
+        return
+    rows = []
+    for pid, d in list(bindings.items())[:30]:
+        nick = d.get("nick") or "Unknown"
+        online_mark = "🟢" if online.get(pid) else "⚪"
+        ban_mark = "🚫 " if pid in banned else ""
+        rows.append([InlineKeyboardButton(
+            f"{online_mark} {ban_mark}{nick} ({pid})",
+            callback_data=f"admin_acc:{pid}"
+        )])
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_back")])
+    await update.message.reply_text(
+        "<b>📋 Все привязанные аккаунты</b>\nВыбери для управления:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+async def admin_orders_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        return
+    lines = ["<b>🧾 Заказы</b>", "━━━━━━━━━━━━━━━━━━"]
+    if not orders:
+        lines.append("Нет заказов.")
+    else:
+        for oid, o in list(orders.items())[-20:]:
+            lines.append(
+                f"<code>{oid}</code> — {o.get('plan')} — {o.get('price_rub')} ₽ — "
+                f"<b>{o.get('status')}</b> — {o.get('nick')}"
+            )
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+async def admin_online(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        return
+    lines = ["<b>🟢 Онлайн сейчас</b>", "━━━━━━━━━━━━━━━━━━"]
+    count = 0
+    for pid, d in bindings.items():
+        if online.get(pid):
+            count += 1
+            nick = d.get("nick") or "Unknown"
+            ban_mark = " 🚫" if pid in banned else ""
+            lines.append(f"🟢 <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+    if count == 0:
+        lines.append("Никого нет онлайн.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 def account_manage_keyboard(pid):
     rows = []
     if pid in banned:
@@ -631,6 +764,131 @@ def account_manage_keyboard(pid):
     rows.append([InlineKeyboardButton("🗑 Отвязать", callback_data=f"admin_unlink:{pid}")])
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")])
     return InlineKeyboardMarkup(rows)
+
+async def send_stars_invoice(update_or_query, context: ContextTypes.DEFAULT_TYPE, plan: str, days: int = 1):
+    if hasattr(update_or_query, "effective_chat"):
+        chat_id = update_or_query.effective_chat.id
+        reply_target = update_or_query.message
+    else:
+        chat_id = update_or_query.message.chat_id
+        reply_target = update_or_query.message
+
+    if plan == "forever":
+        title = "SPTS Script — Forever"
+        description = "Доступ навсегда"
+        rub = PRICE_FOREVER_RUB
+        payload = f"spts_stars_forever_{int(time.time())}"
+        start_param = "spts_forever"
+    else:
+        rub, usd, stars, days = calc_day_price(days)
+        title = f"SPTS Script — {days} дн."
+        description = f"Доступ на {days} дн."
+        payload = f"spts_stars_day_{days}_{int(time.time())}"
+        start_param = f"spts_day_{days}"
+
+    stars = stars_for_rub(rub)
+    prices = [LabeledPrice(label=title, amount=stars)]
+    try:
+        await context.bot.send_invoice(
+            chat_id=chat_id,
+            title=title,
+            description=description,
+            payload=payload,
+            provider_token="",
+            currency="XTR",
+            prices=prices,
+            start_parameter=start_param,
+        )
+        return True
+    except Exception as e:
+        logger.error(f"send_invoice error: {e}")
+        if reply_target:
+            try:
+                await reply_target.reply_text(
+                    "❌ Telegram Stars сейчас недоступны.\n"
+                    "Оплати вручную — напиши @anarff0b1a и пришли скрин перевода Stars.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return False
+
+async def pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.pre_checkout_query
+    try:
+        await query.answer(ok=True)
+    except Exception as e:
+        logger.error(f"pre_checkout error: {e}")
+
+async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    payment = update.message.successful_payment
+    payload = payment.invoice_payload or ""
+    amount = payment.total_amount
+    currency = payment.currency
+    chat_id = update.effective_chat.id
+
+    plan = "stars"
+    days = 1
+    if payload.startswith("spts_stars_"):
+        parts = payload.split("_")
+        if len(parts) >= 3:
+            plan_raw = parts[2]
+            if plan_raw == "forever":
+                plan = "forever"
+            elif plan_raw == "day":
+                plan = "day"
+                if len(parts) > 3 and parts[3].isdigit():
+                    days = int(parts[3])
+
+    nick = "Unknown"
+    player_id = "unknown"
+    found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
+    if found:
+        player_id, data = found[0]
+        nick = data.get("nick") or "Unknown"
+
+    oid = new_order_id()
+    orders[oid] = {
+        "id": oid,
+        "chat_id": chat_id,
+        "player_id": player_id,
+        "nick": nick,
+        "plan": plan if plan != "day" else f"day_{days}",
+        "days": days if plan == "day" else 0,
+        "price_rub": 0,
+        "price_usd": 0,
+        "price_stars": amount,
+        "currency": currency,
+        "status": "paid",
+        "ts": time.time(),
+        "payload": payload,
+    }
+    save_bindings()
+
+    await update.message.reply_text(
+        f"<b>✅ Оплата Stars получена!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"⭐ <b>Сумма:</b> {amount} Stars\n"
+        f"🆔 <b>Заказ:</b> <code>{oid}</code>\n\n"
+        f"Скрипт активирован.",
+        parse_mode="HTML",
+    )
+
+    if ADMIN_ID:
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"<b>⭐ Оплата Stars</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+                f"👤 <b>Ник:</b> {nick}\n"
+                f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
+                f"⭐ <b>Сумма:</b> {amount} Stars\n"
+                f"📦 <b>План:</b> {plan}\n"
+                f"💬 <b>Chat ID:</b> <code>{chat_id}</code>"
+            ),
+            parse_mode="HTML",
+        )
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -646,10 +904,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         card_num = CARD_NUMBER.replace(" ", "")
         formatted = " ".join(card_num[i:i+4] for i in range(0, len(card_num), 4))
+        days_line = f"📅 <b>Дней:</b> {order.get('days', 0)}\n" if order.get("days", 0) else ""
         await query.edit_message_text(
             f"<b>💳 Реквизиты для оплаты</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+            f"{days_line}"
             f"💰 <b>Сумма:</b> {order['price_rub']} ₽\n"
             f"🏦 <b>Банк:</b> {CARD_BANK}\n"
             f"👤 <b>Получатель:</b> {CARD_HOLDER}\n"
@@ -674,7 +934,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Статус: <b>{order['status']}</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("💳 Показать реквизиты", callback_data=f"order_pay:{oid}")],
+                [InlineKeyboardButton("💳 Карта", callback_data=f"order_pay:{oid}")],
+                [InlineKeyboardButton("⭐ Stars", callback_data=f"stars_buy:{oid}")],
                 [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
             ]),
         )
@@ -766,6 +1027,19 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Или /cancel — отмена.",
             parse_mode="HTML",
         )
+        return
+
+    if data.startswith("stars_buy:"):
+        plan_raw = data.split(":", 1)[1]
+        if plan_raw in orders:
+            order = orders.get(plan_raw)
+            if order and order.get("plan", "").startswith("day_"):
+                days = order.get("days", 1)
+                await send_stars_invoice(update, context, "day", days)
+            else:
+                await send_stars_invoice(update, context, "forever")
+        else:
+            await send_stars_invoice(update, context, "forever")
         return
 
     if data == "admin_all":
@@ -902,16 +1176,58 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "menu_pay":
         await query.edit_message_text(
-            "<b>💳 Способы оплаты</b>\n"
+            "<b>Варианты оплаты</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "Выбери удобный способ:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🛡 FunPay (безопасно)", url=FUNPAY_URL)],
-                [InlineKeyboardButton("💳 Прямой перевод на карту", callback_data="pay_card")],
+                [InlineKeyboardButton("♾️ Навсегда", callback_data="pay_forever")],
+                [InlineKeyboardButton("📅 1 день", callback_data="pay_day")],
+                [InlineKeyboardButton("⭐ Telegram Stars", callback_data="pay_stars")],
                 [InlineKeyboardButton("⬅️ Назад", callback_data="menu_main")],
             ]),
         )
+        return
+
+    if data == "pay_forever":
+        await create_order(update, context, plan="forever")
+        return
+
+    if data == "pay_day":
+        context.user_data["await_days"] = True
+        await query.edit_message_text(
+            "<b>📅 Оплата на N дней</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"Цена за 1 день: <b>{PRICE_DAY_RUB} ₽</b>\n"
+            f"Цена за N дней: <b>{PRICE_DAY_RUB} ₽ × N</b>\n\n"
+            f"Напиши <b>число дней</b> (1–365):",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
+            ]),
+        )
+        return
+
+    if data == "pay_stars":
+        await query.edit_message_text(
+            "<b>⭐ Оплата Telegram Stars</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Выбери план:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"♾️ Forever — {stars_for_rub(PRICE_FOREVER_RUB)} ⭐", callback_data="stars_plan:forever")],
+                [InlineKeyboardButton(f"📅 1 день — {stars_for_rub(PRICE_DAY_RUB)} ⭐", callback_data="stars_plan:day")],
+                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
+            ]),
+        )
+        return
+
+    if data.startswith("stars_plan:"):
+        plan = data.split(":", 1)[1]
+        if plan == "forever":
+            await send_stars_invoice(update, context, "forever")
+        else:
+            await send_stars_invoice(update, context, "day", 1)
         return
 
     if data == "pay_card":
@@ -945,7 +1261,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Напиши разработчику и пришли:\n"
             "• 📸 <b>чек</b> об оплате\n"
             "• 🆔 <b>игровой ID</b>\n"
-            "• 📦 <b>что покупаешь</b> (Forever / 1 day)\n\n"
+            "• 📦 <b>что покупаешь</b> (Forever / N дней)\n\n"
             f"👤 @{DEV_USERNAME}",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
@@ -1069,6 +1385,31 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
+    chat_id = update.effective_chat.id
+
+    if is_admin(chat_id):
+        if text == "🛠 Админ-панель":
+            await admin_command(update, context)
+            return
+        if text == "📋 Аккаунты":
+            await admin_accounts(update, context)
+            return
+        if text == "🧾 Заказы":
+            await admin_orders_list(update, context)
+            return
+        if text == "👥 Онлайн":
+            await admin_online(update, context)
+            return
+
+    if context.user_data.get("await_days") and text.isdigit():
+        days = int(text)
+        if days < 1 or days > 365:
+            await update.message.reply_text("❌ Введи число от 1 до 365.")
+            return
+        context.user_data["await_days"] = False
+        await create_order(update, context, plan="day", days=days)
+        return
+
     if text == "📊 Статистика":
         await stats_command(update, context)
     elif text == "⚙️ Настройки":
@@ -1081,7 +1422,7 @@ async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_T
         await help_command(update, context)
         return
 
-    if is_admin(update.effective_chat.id):
+    if is_admin(chat_id):
         oid = context.user_data.get("reply_to")
         if oid and text and not text.startswith("/"):
             order = orders.get(oid)
@@ -1265,6 +1606,8 @@ if __name__ == "__main__":
         application.add_handler(CommandHandler("testorder", testorder_command))
         application.add_handler(CommandHandler("cancel", cancel_command))
         application.add_handler(CommandHandler("admin", admin_command))
+        application.add_handler(PreCheckoutQueryHandler(pre_checkout))
+        application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
         application.add_handler(CallbackQueryHandler(button_callback))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bottom_buttons_handler))
         logger.info("Telegram бот запущен (polling)...")
