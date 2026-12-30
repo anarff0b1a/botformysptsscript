@@ -14,14 +14,12 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     KeyboardButton,
-    LabeledPrice,
 )
 from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
-    PreCheckoutQueryHandler,
     filters,
     ContextTypes,
 )
@@ -40,7 +38,6 @@ CARD_BANK = os.environ.get("CARD_BANK", "Альфа-Банк")
 
 PRICE_FOREVER_RUB = 149
 PRICE_DAY_RUB = 15
-STAR_TO_RUB = 1.5
 USD_RATE = 90
 USD_RATE_CACHE = {"rate": USD_RATE, "ts": 0}
 USD_RATE_TTL = 3600
@@ -120,16 +117,12 @@ def update_usd_rate(force=False):
         logger.warning(f"USD rate fetch failed: {e}")
     return USD_RATE
 
-def stars_for_rub(rub: int) -> int:
-    return max(1, int(round(rub / STAR_TO_RUB)))
-
 def calc_day_price(days: int):
     days = max(1, int(days))
     rub = PRICE_DAY_RUB * days
     rate = update_usd_rate()
     usd = round(rub / rate, 2)
-    stars = stars_for_rub(rub)
-    return rub, usd, stars, days
+    return rub, usd, days
 
 UPSTASH_URL = (
     os.environ.get("UPSTASH_URL")
@@ -358,7 +351,6 @@ def price_text():
         f"📅 <b>1 день:</b> {PRICE_DAY_RUB} ₽ / ${d_usd}\n"
         f"📅 <b>N дней:</b> {PRICE_DAY_RUB} ₽ × N (пример 2 дня: {PRICE_DAY_RUB * 2} ₽ / ${d2_usd})\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"⭐ <b>Stars:</b> 1 ₽ ≈ {STAR_TO_RUB:.2f} ⭐\n"
         f"💵 <b>Курс:</b> 1 $ = {rate} ₽\n"
         f"💬 По вопросам: @{DEV_USERNAME}"
     )
@@ -444,7 +436,6 @@ async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    kb = admin_keyboard() if is_admin(chat_id) else bottom_keyboard()
     await update.message.reply_text(
         price_text(),
         parse_mode="HTML",
@@ -580,11 +571,10 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan:
         price = PRICE_FOREVER_RUB
         rate = update_usd_rate()
         price_usd = round(price / rate, 2)
-        price_stars = stars_for_rub(price)
         plan_label = "♾️ Навсегда"
         days_val = 0
     else:
-        price, price_usd, price_stars, days = calc_day_price(days)
+        price, price_usd, days = calc_day_price(days)
         plan_label = f"📅 {days} дн."
         days_val = days
 
@@ -607,7 +597,6 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan:
         "days": days_val,
         "price_rub": price,
         "price_usd": price_usd,
-        "price_stars": price_stars,
         "status": "pending",
         "ts": time.time(),
     }
@@ -619,14 +608,12 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan:
         f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
         f"📦 <b>План:</b> {plan_label}\n"
         f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
-        f"⭐ <b>Stars:</b> {price_stars}\n"
         f"👤 <b>Ник:</b> {nick}\n"
         f"🆔 <b>ID:</b> <code>{player_id}</code>\n\n"
         f"Выбери способ оплаты:",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("💳 Карта", callback_data=f"order_pay:{oid}")],
-            [InlineKeyboardButton("⭐ Stars", callback_data=f"stars_buy:{oid}")],
             [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
         ]),
     )
@@ -637,7 +624,7 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan:
             f"━━━━━━━━━━━━━━━━━━\n"
             f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
             f"📦 <b>План:</b> {plan_label}\n"
-            f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd} / {price_stars} ⭐\n"
+            f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
             f"👤 <b>Ник:</b> {nick}\n"
             f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
             f"💬 <b>Chat ID:</b> <code>{chat_id}</code>\n"
@@ -765,131 +752,6 @@ def account_manage_keyboard(pid):
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")])
     return InlineKeyboardMarkup(rows)
 
-async def send_stars_invoice(update_or_query, context: ContextTypes.DEFAULT_TYPE, plan: str, days: int = 1):
-    if hasattr(update_or_query, "effective_chat"):
-        chat_id = update_or_query.effective_chat.id
-        reply_target = update_or_query.message
-    else:
-        chat_id = update_or_query.message.chat_id
-        reply_target = update_or_query.message
-
-    if plan == "forever":
-        title = "SPTS Script — Forever"
-        description = "Доступ навсегда"
-        rub = PRICE_FOREVER_RUB
-        payload = f"spts_stars_forever_{int(time.time())}"
-        start_param = "spts_forever"
-    else:
-        rub, usd, stars, days = calc_day_price(days)
-        title = f"SPTS Script — {days} дн."
-        description = f"Доступ на {days} дн."
-        payload = f"spts_stars_day_{days}_{int(time.time())}"
-        start_param = f"spts_day_{days}"
-
-    stars = stars_for_rub(rub)
-    prices = [LabeledPrice(label=title, amount=stars)]
-    try:
-        await context.bot.send_invoice(
-            chat_id=chat_id,
-            title=title,
-            description=description,
-            payload=payload,
-            provider_token="",
-            currency="XTR",
-            prices=prices,
-            start_parameter=start_param,
-        )
-        return True
-    except Exception as e:
-        logger.error(f"send_invoice error: {e}")
-        if reply_target:
-            try:
-                await reply_target.reply_text(
-                    "❌ Telegram Stars сейчас недоступны.\n"
-                    "Оплати вручную — напиши @anarff0b1a и пришли скрин перевода Stars.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-        return False
-
-async def pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.pre_checkout_query
-    try:
-        await query.answer(ok=True)
-    except Exception as e:
-        logger.error(f"pre_checkout error: {e}")
-
-async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    payment = update.message.successful_payment
-    payload = payment.invoice_payload or ""
-    amount = payment.total_amount
-    currency = payment.currency
-    chat_id = update.effective_chat.id
-
-    plan = "stars"
-    days = 1
-    if payload.startswith("spts_stars_"):
-        parts = payload.split("_")
-        if len(parts) >= 3:
-            plan_raw = parts[2]
-            if plan_raw == "forever":
-                plan = "forever"
-            elif plan_raw == "day":
-                plan = "day"
-                if len(parts) > 3 and parts[3].isdigit():
-                    days = int(parts[3])
-
-    nick = "Unknown"
-    player_id = "unknown"
-    found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
-    if found:
-        player_id, data = found[0]
-        nick = data.get("nick") or "Unknown"
-
-    oid = new_order_id()
-    orders[oid] = {
-        "id": oid,
-        "chat_id": chat_id,
-        "player_id": player_id,
-        "nick": nick,
-        "plan": plan if plan != "day" else f"day_{days}",
-        "days": days if plan == "day" else 0,
-        "price_rub": 0,
-        "price_usd": 0,
-        "price_stars": amount,
-        "currency": currency,
-        "status": "paid",
-        "ts": time.time(),
-        "payload": payload,
-    }
-    save_bindings()
-
-    await update.message.reply_text(
-        f"<b>✅ Оплата Stars получена!</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"⭐ <b>Сумма:</b> {amount} Stars\n"
-        f"🆔 <b>Заказ:</b> <code>{oid}</code>\n\n"
-        f"Скрипт активирован.",
-        parse_mode="HTML",
-    )
-
-    if ADMIN_ID:
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
-            text=(
-                f"<b>⭐ Оплата Stars</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
-                f"👤 <b>Ник:</b> {nick}\n"
-                f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
-                f"⭐ <b>Сумма:</b> {amount} Stars\n"
-                f"📦 <b>План:</b> {plan}\n"
-                f"💬 <b>Chat ID:</b> <code>{chat_id}</code>"
-            ),
-            parse_mode="HTML",
-        )
-
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -935,7 +797,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("💳 Карта", callback_data=f"order_pay:{oid}")],
-                [InlineKeyboardButton("⭐ Stars", callback_data=f"stars_buy:{oid}")],
                 [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
             ]),
         )
@@ -1027,19 +888,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Или /cancel — отмена.",
             parse_mode="HTML",
         )
-        return
-
-    if data.startswith("stars_buy:"):
-        plan_raw = data.split(":", 1)[1]
-        if plan_raw in orders:
-            order = orders.get(plan_raw)
-            if order and order.get("plan", "").startswith("day_"):
-                days = order.get("days", 1)
-                await send_stars_invoice(update, context, "day", days)
-            else:
-                await send_stars_invoice(update, context, "forever")
-        else:
-            await send_stars_invoice(update, context, "forever")
         return
 
     if data == "admin_all":
@@ -1183,7 +1031,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("♾️ Навсегда", callback_data="pay_forever")],
                 [InlineKeyboardButton("📅 1 день", callback_data="pay_day")],
-                [InlineKeyboardButton("⭐ Telegram Stars", callback_data="pay_stars")],
+                [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
                 [InlineKeyboardButton("⬅️ Назад", callback_data="menu_main")],
             ]),
         )
@@ -1206,28 +1054,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
             ]),
         )
-        return
-
-    if data == "pay_stars":
-        await query.edit_message_text(
-            "<b>⭐ Оплата Telegram Stars</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Выбери план:",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"♾️ Forever — {stars_for_rub(PRICE_FOREVER_RUB)} ⭐", callback_data="stars_plan:forever")],
-                [InlineKeyboardButton(f"📅 1 день — {stars_for_rub(PRICE_DAY_RUB)} ⭐", callback_data="stars_plan:day")],
-                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
-            ]),
-        )
-        return
-
-    if data.startswith("stars_plan:"):
-        plan = data.split(":", 1)[1]
-        if plan == "forever":
-            await send_stars_invoice(update, context, "forever")
-        else:
-            await send_stars_invoice(update, context, "day", 1)
         return
 
     if data == "pay_card":
@@ -1606,8 +1432,6 @@ if __name__ == "__main__":
         application.add_handler(CommandHandler("testorder", testorder_command))
         application.add_handler(CommandHandler("cancel", cancel_command))
         application.add_handler(CommandHandler("admin", admin_command))
-        application.add_handler(PreCheckoutQueryHandler(pre_checkout))
-        application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
         application.add_handler(CallbackQueryHandler(button_callback))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bottom_buttons_handler))
         logger.info("Telegram бот запущен (polling)...")
