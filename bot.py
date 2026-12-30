@@ -29,7 +29,7 @@ PORT = int(os.environ.get("PORT", 10000))
 DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "6797419558"))
 FUNPAY_URL = os.environ.get("FUNPAY_URL", "https://funpay.com/lots/offer?id=81731744")
 
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "2200153625177960")
@@ -89,8 +89,16 @@ def _safe_int(val, default=0):
     except (TypeError, ValueError):
         return default
 
-UPSTASH_URL = os.environ.get("UPSTASH_URL", "").rstrip("/")
-UPSTASH_TOKEN = os.environ.get("UPSTASH_TOKEN", "")
+UPSTASH_URL = (
+    os.environ.get("UPSTASH_URL")
+    or os.environ.get("UPSTASH_REDIS_REST_URL")
+    or ""
+).rstrip("/")
+UPSTASH_TOKEN = (
+    os.environ.get("UPSTASH_TOKEN")
+    or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+    or ""
+)
 
 def _redis_cmd(cmd, *args):
     if not UPSTASH_URL or not UPSTASH_TOKEN:
@@ -114,12 +122,14 @@ def load_bindings():
         try:
             data = json.loads(raw["result"])
             if isinstance(data, dict):
-                bindings = data.get("bindings", {})
-                banned = set(data.get("banned", []))
-                orders = data.get("orders", {})
+                bindings = data.get("bindings", {}) or {}
+                banned = set(data.get("banned", []) or [])
+                orders = data.get("orders", {}) or {}
             else:
                 bindings = data
-            logger.info(f"Загружено из Redis: bindings={len(bindings)} banned={len(banned)} orders={len(orders)}")
+            logger.info(
+                f"Загружено из Redis: bindings={len(bindings)} banned={len(banned)} orders={len(orders)}"
+            )
             return
         except Exception as e:
             logger.error(f"Redis parse error: {e}")
@@ -127,23 +137,28 @@ def load_bindings():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 raw2 = json.load(f)
-            converted = {}
-            for pid, val in raw2.items():
-                if isinstance(val, dict):
-                    notify = val.get("notify") or default_notify()
-                    notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
-                    converted[str(pid)] = {
-                        "chat_id": val.get("chat_id"),
-                        "nick": val.get("nick", "Unknown"),
-                        "notify": notify,
-                    }
-                else:
-                    converted[str(pid)] = {
-                        "chat_id": val,
-                        "nick": "Unknown",
-                        "notify": default_notify(),
-                    }
-            bindings = converted
+            if isinstance(raw2, dict) and ("bindings" in raw2 or "banned" in raw2):
+                bindings = raw2.get("bindings", {}) or {}
+                banned = set(raw2.get("banned", []) or [])
+                orders = raw2.get("orders", {}) or {}
+            else:
+                converted = {}
+                for pid, val in raw2.items():
+                    if isinstance(val, dict):
+                        notify = val.get("notify") or default_notify()
+                        notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
+                        converted[str(pid)] = {
+                            "chat_id": val.get("chat_id"),
+                            "nick": val.get("nick", "Unknown"),
+                            "notify": notify,
+                        }
+                    else:
+                        converted[str(pid)] = {
+                            "chat_id": val,
+                            "nick": "Unknown",
+                            "notify": default_notify(),
+                        }
+                bindings = converted
             logger.info(f"Загружено из файла: {len(bindings)}")
         except Exception as e:
             logger.error(f"Файл битый: {e}")
@@ -373,6 +388,22 @@ async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    if is_admin(chat_id):
+        lines = ["<b>📋 Все привязанные аккаунты (админ)</b>", "━━━━━━━━━━━━━━━━━━"]
+        if not bindings:
+            lines.append("Нет аккаунтов.")
+        else:
+            for pid, d in bindings.items():
+                nick = d.get("nick") or "Unknown"
+                online_mark = "🟢" if online.get(pid) else "⚪"
+                ban_mark = " 🚫" if pid in banned else ""
+                lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=bottom_keyboard(),
+        )
+        return
     found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
     if found:
         lines = ["<b>✅ Привязанные аккаунты:</b>", "━━━━━━━━━━━━━━━━━━"]
@@ -591,6 +622,16 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]),
     )
 
+def account_manage_keyboard(pid):
+    rows = []
+    if pid in banned:
+        rows.append([InlineKeyboardButton("✅ Разбанить", callback_data=f"admin_unban:{pid}")])
+    else:
+        rows.append([InlineKeyboardButton("🚫 Забанить", callback_data=f"admin_ban:{pid}")])
+    rows.append([InlineKeyboardButton("🗑 Отвязать", callback_data=f"admin_unlink:{pid}")])
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")])
+    return InlineKeyboardMarkup(rows)
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -731,20 +772,99 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(chat_id):
             await query.answer("Нет доступа", show_alert=True)
             return
-        lines = ["<b>📋 Все привязанные аккаунты</b>", "━━━━━━━━━━━━━━━━━━"]
         if not bindings:
-            lines.append("Нет аккаунтов.")
-        else:
-            for pid, d in bindings.items():
-                nick = d.get("nick") or "Unknown"
-                online_mark = "🟢" if online.get(pid) else "⚪"
-                ban_mark = " 🚫" if pid in banned else ""
-                lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+            await query.edit_message_text("Нет привязанных аккаунтов.")
+            return
+        rows = []
+        for pid, d in list(bindings.items())[:30]:
+            nick = d.get("nick") or "Unknown"
+            online_mark = "🟢" if online.get(pid) else "⚪"
+            ban_mark = "🚫 " if pid in banned else ""
+            rows.append([InlineKeyboardButton(
+                f"{online_mark} {ban_mark}{nick} ({pid})",
+                callback_data=f"admin_acc:{pid}"
+            )])
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_back")])
         await query.edit_message_text(
-            "\n".join(lines),
+            "<b>📋 Все привязанные аккаунты</b>\nВыбери для управления:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+
+    if data.startswith("admin_acc:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        pid = data.split(":", 1)[1]
+        d = bindings.get(pid)
+        if not d:
+            await query.edit_message_text("❌ Аккаунт не найден.")
+            return
+        nick = d.get("nick") or "Unknown"
+        online_mark = "🟢 Онлайн" if online.get(pid) else "⚪ Оффлайн"
+        ban_mark = "🚫 Забанен" if pid in banned else "✅ Активен"
+        await query.edit_message_text(
+            f"<b>👤 Аккаунт</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 <b>ID:</b> <code>{pid}</code>\n"
+            f"👤 <b>Ник:</b> {nick}\n"
+            f"📶 <b>Статус:</b> {online_mark}\n"
+            f"🛡 <b>Бан:</b> {ban_mark}\n"
+            f"💬 <b>Chat ID:</b> <code>{d.get('chat_id')}</code>",
+            parse_mode="HTML",
+            reply_markup=account_manage_keyboard(pid),
+        )
+        return
+
+    if data.startswith("admin_ban:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        pid = data.split(":", 1)[1]
+        banned.add(pid)
+        save_bindings()
+        with _status_cache_lock:
+            _status_cache.pop(pid, None)
+        await query.edit_message_text(
+            f"🚫 <b>Забанен</b> <code>{pid}</code>",
+            parse_mode="HTML",
+            reply_markup=account_manage_keyboard(pid),
+        )
+        return
+
+    if data.startswith("admin_unban:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        pid = data.split(":", 1)[1]
+        banned.discard(pid)
+        save_bindings()
+        with _status_cache_lock:
+            _status_cache.pop(pid, None)
+        await query.edit_message_text(
+            f"✅ <b>Разбанен</b> <code>{pid}</code>",
+            parse_mode="HTML",
+            reply_markup=account_manage_keyboard(pid),
+        )
+        return
+
+    if data.startswith("admin_unlink:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        pid = data.split(":", 1)[1]
+        if pid in bindings:
+            del bindings[pid]
+            banned.discard(pid)
+            save_bindings()
+            with _status_cache_lock:
+                _status_cache.pop(pid, None)
+        await query.edit_message_text(
+            f"🗑 <b>Отвязан</b> <code>{pid}</code>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ Назад", callback_data="admin_back")],
+                [InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")],
             ]),
         )
         return
