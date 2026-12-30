@@ -435,7 +435,6 @@ async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
     await update.message.reply_text(
         price_text(),
         parse_mode="HTML",
@@ -564,45 +563,51 @@ def expire_stat_requests():
         if now - pending_stat_requests[req_id]["ts"] > 90:
             del pending_stat_requests[req_id]
 
-async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan: str = "forever", days: int = 1):
-    chat_id = update.effective_chat.id
-    user = update.effective_user
-    if plan == "forever":
-        price = PRICE_FOREVER_RUB
-        rate = update_usd_rate()
-        price_usd = round(price / rate, 2)
-        plan_label = "♾️ Навсегда"
-        days_val = 0
-    else:
-        price, price_usd, days = calc_day_price(days)
-        plan_label = f"📅 {days} дн."
-        days_val = days
-
+def build_order(chat_id, user_id, username, plan, days, price_rub, price_usd):
     player_id = "unknown"
     nick = "Unknown"
     found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
     if found:
         player_id, data = found[0]
         nick = data.get("nick") or "Unknown"
-
     oid = new_order_id()
     orders[oid] = {
         "id": oid,
         "chat_id": chat_id,
-        "user_id": user.id,
-        "username": user.username or "",
+        "user_id": user_id,
+        "username": username or "",
         "player_id": player_id,
         "nick": nick,
-        "plan": plan if plan == "forever" else f"day_{days}",
-        "days": days_val,
-        "price_rub": price,
+        "plan": plan,
+        "days": days,
+        "price_rub": price_rub,
         "price_usd": price_usd,
         "status": "pending",
         "ts": time.time(),
     }
     save_bindings()
+    return oid, player_id, nick
 
-    await update.message.reply_text(
+async def create_order_from_message(message, user_id, username, plan="forever", days=1):
+    chat_id = message.chat_id
+    if plan == "forever":
+        price = PRICE_FOREVER_RUB
+        rate = update_usd_rate()
+        price_usd = round(price / rate, 2)
+        plan_label = "♾️ Навсегда"
+        days_val = 0
+        plan_key = "forever"
+    else:
+        price, price_usd, days = calc_day_price(days)
+        plan_label = f"📅 {days} дн."
+        days_val = days
+        plan_key = f"day_{days}"
+
+    oid, player_id, nick = build_order(
+        chat_id, user_id, username, plan_key, days_val, price, price_usd
+    )
+
+    await message.reply_text(
         f"<b>🧾 Заказ создан</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
@@ -613,7 +618,7 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan:
         f"Выбери способ оплаты:",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("💳 Карта", callback_data=f"order_pay:{oid}")],
+            [InlineKeyboardButton("💳 Перевод по номеру карты", callback_data=f"order_card:{oid}")],
             [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
         ]),
     )
@@ -628,20 +633,23 @@ async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE, plan:
             f"👤 <b>Ник:</b> {nick}\n"
             f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
             f"💬 <b>Chat ID:</b> <code>{chat_id}</code>\n"
-            f"🔗 <b>Юзер:</b> @{user.username or '—'}\n"
+            f"🔗 <b>Юзер:</b> @{username or '—'}\n"
             f"🕒 <b>Время:</b> {local_time_str()}"
         )
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
-            text=admin_text,
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Подтвердить оплату", callback_data=f"order_ok:{oid}")],
-                [InlineKeyboardButton("❌ Отклонить", callback_data=f"order_no:{oid}")],
-                [InlineKeyboardButton("💬 Ответить клиенту", callback_data=f"order_reply:{oid}")],
-            ]),
-        )
-    logger.info(f"Создан заказ {oid} chat_id={chat_id} plan={plan}")
+        try:
+            await message.get_bot().send_message(
+                chat_id=ADMIN_ID,
+                text=admin_text,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Подтвердить оплату", callback_data=f"order_ok:{oid}")],
+                    [InlineKeyboardButton("❌ Отклонить", callback_data=f"order_no:{oid}")],
+                    [InlineKeyboardButton("💬 Ответить клиенту", callback_data=f"order_reply:{oid}")],
+                ]),
+            )
+        except Exception as e:
+            logger.error(f"Не смог уведомить админа: {e}")
+    logger.info(f"Создан заказ {oid} chat_id={chat_id} plan={plan_key}")
 
 async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -653,7 +661,13 @@ async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     days = 1
     if len(args) > 1 and args[1].isdigit():
         days = int(args[1])
-    await create_order(update, context, plan="forever" if plan == "forever" else "day", days=days)
+    await create_order_from_message(
+        update.message,
+        update.effective_user.id,
+        update.effective_user.username,
+        plan="forever" if plan == "forever" else "day",
+        days=days,
+    )
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["reply_to"] = None
@@ -752,34 +766,68 @@ def account_manage_keyboard(pid):
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")])
     return InlineKeyboardMarkup(rows)
 
+def card_details_text(order):
+    card_num = CARD_NUMBER.replace(" ", "")
+    formatted = " ".join(card_num[i:i+4] for i in range(0, len(card_num), 4))
+    days_line = f"📅 <b>Дней:</b> {order.get('days', 0)}\n" if order.get("days", 0) else ""
+    return (
+        f"<b>💳 Перевод по номеру карты</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 <b>Заказ:</b> <code>{order['id']}</code>\n"
+        f"{days_line}"
+        f"💰 <b>Сумма:</b> {order['price_rub']} ₽ / ${order['price_usd']}\n"
+        f"🏦 <b>Банк:</b> {CARD_BANK}\n"
+        f"👤 <b>Получатель:</b> {CARD_HOLDER}\n"
+        f"💳 <b>Карта:</b>\n<code>{formatted}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<b>⚠️ Важно:</b>\n"
+        f"• Переводи <b>точно</b> сумму\n"
+        f"• <b>Не указывай</b> комментарий к переводу\n"
+        f"• После перевода — напиши @{DEV_USERNAME}\n"
+        f"• Пришли <b>чек</b> и <b>свой игровой ID</b>\n\n"
+        f"<i>Номер карты — только для перевода. Не сохраняй его.</i>"
+    )
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
     chat_id = query.message.chat_id
 
-    if data.startswith("order_pay:"):
+    if data.startswith("order_card:"):
         oid = data.split(":", 1)[1]
         order = orders.get(oid)
         if not order:
             await query.edit_message_text("❌ Заказ не найден.")
             return
-        card_num = CARD_NUMBER.replace(" ", "")
-        formatted = " ".join(card_num[i:i+4] for i in range(0, len(card_num), 4))
-        days_line = f"📅 <b>Дней:</b> {order.get('days', 0)}\n" if order.get("days", 0) else ""
         await query.edit_message_text(
-            f"<b>💳 Реквизиты для оплаты</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
-            f"{days_line}"
-            f"💰 <b>Сумма:</b> {order['price_rub']} ₽\n"
-            f"🏦 <b>Банк:</b> {CARD_BANK}\n"
-            f"👤 <b>Получатель:</b> {CARD_HOLDER}\n"
-            f"💳 <b>Карта:</b>\n<code>{formatted}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"После перевода пришли чек @{DEV_USERNAME}.",
+            card_details_text(order),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Я перевёл", callback_data=f"order_done:{oid}")],
+                [InlineKeyboardButton("⬅️ Назад", callback_data=f"order_back:{oid}")],
+            ]),
+        )
+        return
+
+    if data.startswith("order_done:"):
+        oid = data.split(":", 1)[1]
+        order = orders.get(oid)
+        if not order:
+            await query.edit_message_text("❌ Заказ не найден.")
+            return
+        await query.edit_message_text(
+            f"<b>✅ Спасибо!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+            f"Напиши разработчику @{DEV_USERNAME} и пришли:\n"
+            f"• 📸 <b>чек</b> об оплате\n"
+            f"• 🆔 <b>игровой ID</b>\n"
+            f"• 📦 <b>что покупаешь</b>\n\n"
+            f"После проверки заказ будет подтверждён.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
                 [InlineKeyboardButton("⬅️ Назад", callback_data=f"order_back:{oid}")],
             ]),
         )
@@ -793,10 +841,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             f"<b>🧾 Заказ</b> <code>{oid}</code>\n"
             f"📦 {order['plan']} — {order['price_rub']} ₽\n"
-            f"Статус: <b>{order['status']}</b>",
+            f"Статус: <b>{order['status']}</b>\n\n"
+            f"Выбери способ оплаты:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("💳 Карта", callback_data=f"order_pay:{oid}")],
+                [InlineKeyboardButton("💳 Перевод по номеру карты", callback_data=f"order_card:{oid}")],
                 [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
             ]),
         )
@@ -1026,19 +1075,23 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "<b>Варианты оплаты</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "Выбери удобный способ:",
+            "Выбери тариф:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("♾️ Навсегда", callback_data="pay_forever")],
-                [InlineKeyboardButton("📅 1 день", callback_data="pay_day")],
-                [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
+                [InlineKeyboardButton("📅 N дней", callback_data="pay_day")],
                 [InlineKeyboardButton("⬅️ Назад", callback_data="menu_main")],
             ]),
         )
         return
 
     if data == "pay_forever":
-        await create_order(update, context, plan="forever")
+        await create_order_from_message(
+            query.message,
+            query.from_user.id,
+            query.from_user.username,
+            plan="forever",
+        )
         return
 
     if data == "pay_day":
@@ -1051,47 +1104,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Напиши <b>число дней</b> (1–365):",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
-            ]),
-        )
-        return
-
-    if data == "pay_card":
-        card_num = CARD_NUMBER.replace(" ", "")
-        formatted = " ".join(card_num[i:i+4] for i in range(0, len(card_num), 4))
-        await query.edit_message_text(
-            f"<b>💳 Прямой перевод на карту</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"🏦 <b>Банк:</b> {CARD_BANK}\n"
-            f"👤 <b>Получатель:</b> {CARD_HOLDER}\n"
-            f"💳 <b>Номер карты:</b>\n<code>{formatted}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"<b>⚠️ Важно:</b>\n"
-            f"• Переводи <b>точно</b> сумму из прайса\n"
-            f"• <b>Не указывай</b> комментарий к переводу\n"
-            f"• После перевода — напиши @{DEV_USERNAME}\n"
-            f"• Пришли <b>чек</b> и <b>свой игровой ID</b>\n\n"
-            f"<i>Номер карты — только для перевода. Не сохраняй его.</i>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Я перевёл", callback_data="pay_done")],
-                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
-            ]),
-        )
-        return
-
-    if data == "pay_done":
-        await query.edit_message_text(
-            "<b>✅ Спасибо!</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Напиши разработчику и пришли:\n"
-            "• 📸 <b>чек</b> об оплате\n"
-            "• 🆔 <b>игровой ID</b>\n"
-            "• 📦 <b>что покупаешь</b> (Forever / N дней)\n\n"
-            f"👤 @{DEV_USERNAME}",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
                 [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
             ]),
         )
@@ -1233,7 +1245,13 @@ async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_T
             await update.message.reply_text("❌ Введи число от 1 до 365.")
             return
         context.user_data["await_days"] = False
-        await create_order(update, context, plan="day", days=days)
+        await create_order_from_message(
+            update.message,
+            update.effective_user.id,
+            update.effective_user.username,
+            plan="day",
+            days=days,
+        )
         return
 
     if text == "📊 Статистика":
