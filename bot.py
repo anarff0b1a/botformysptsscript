@@ -5,6 +5,7 @@ import threading
 import logging
 import time
 import urllib.request
+import urllib.parse
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 from telegram import (
@@ -28,6 +29,12 @@ PORT = int(os.environ.get("PORT", 10000))
 DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+FUNPAY_URL = os.environ.get("FUNPAY_URL", "https://funpay.com/lots/offer?id=81731744")
+
+CARD_NUMBER = os.environ.get("CARD_NUMBER", "2200153625177960")
+CARD_HOLDER = os.environ.get("CARD_HOLDER", "Павел Ж.")
+CARD_BANK = os.environ.get("CARD_BANK", "Альфа-Банк")
 
 PRICE_FOREVER_RUB = 149
 PRICE_DAY_RUB = 15
@@ -49,10 +56,12 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bindings = {}
+banned = set()
 pending_stat_requests = {}
 last_seen = {}
 online = {}
 left_notified = set()
+orders = {}
 
 ALL_EVENTS = [
     ("kicked_or_error",  "⚠️ Кик / ошибка подключения"),
@@ -80,44 +89,84 @@ def _safe_int(val, default=0):
     except (TypeError, ValueError):
         return default
 
-def load_bindings():
-    global bindings
-    if not os.path.exists(DATA_FILE):
-        return
+UPSTASH_URL = os.environ.get("UPSTASH_URL", "").rstrip("/")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_TOKEN", "")
+
+def _redis_cmd(cmd, *args):
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return None
+    parts = [urllib.parse.quote(str(a), safe="") for a in args]
+    url = f"{UPSTASH_URL}/{cmd}/" + "/".join(parts) if parts else f"{UPSTASH_URL}/{cmd}"
+    req = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}
+    )
     try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        converted = {}
-        for pid, val in raw.items():
-            if isinstance(val, dict):
-                notify = val.get("notify") or default_notify()
-                notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
-                converted[str(pid)] = {
-                    "chat_id": val.get("chat_id"),
-                    "nick": val.get("nick", "Unknown"),
-                    "notify": notify,
-                }
-            else:
-                converted[str(pid)] = {
-                    "chat_id": val,
-                    "nick": "Unknown",
-                    "notify": default_notify(),
-                }
-        bindings = converted
-        logger.info(f"Загружено привязок: {len(bindings)}")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read())
     except Exception as e:
-        logger.error(f"Ошибка загрузки привязок: {e}")
-        bindings = {}
+        logger.error(f"Redis error ({cmd}): {e}")
+        return None
+
+def load_bindings():
+    global bindings, banned, orders
+    raw = _redis_cmd("get", "spts_bindings")
+    if raw and raw.get("result"):
+        try:
+            data = json.loads(raw["result"])
+            if isinstance(data, dict):
+                bindings = data.get("bindings", {})
+                banned = set(data.get("banned", []))
+                orders = data.get("orders", {})
+            else:
+                bindings = data
+            logger.info(f"Загружено из Redis: bindings={len(bindings)} banned={len(banned)} orders={len(orders)}")
+            return
+        except Exception as e:
+            logger.error(f"Redis parse error: {e}")
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                raw2 = json.load(f)
+            converted = {}
+            for pid, val in raw2.items():
+                if isinstance(val, dict):
+                    notify = val.get("notify") or default_notify()
+                    notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
+                    converted[str(pid)] = {
+                        "chat_id": val.get("chat_id"),
+                        "nick": val.get("nick", "Unknown"),
+                        "notify": notify,
+                    }
+                else:
+                    converted[str(pid)] = {
+                        "chat_id": val,
+                        "nick": "Unknown",
+                        "notify": default_notify(),
+                    }
+            bindings = converted
+            logger.info(f"Загружено из файла: {len(bindings)}")
+        except Exception as e:
+            logger.error(f"Файл битый: {e}")
 
 def save_bindings():
     with _bindings_lock:
+        data = json.dumps({
+            "bindings": bindings,
+            "banned": list(banned),
+            "orders": orders,
+        }, ensure_ascii=False)
+        if UPSTASH_URL and UPSTASH_TOKEN:
+            try:
+                _redis_cmd("set", "spts_bindings", data)
+            except Exception as e:
+                logger.error(f"Redis save error: {e}")
         try:
             tmp = DATA_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(bindings, f, ensure_ascii=False, indent=2)
+                f.write(data)
             os.replace(tmp, DATA_FILE)
         except Exception as e:
-            logger.error(f"Ошибка сохранения привязок: {e}")
+            logger.error(f"File save error: {e}")
 
 def local_time_str():
     now_utc = datetime.now(timezone.utc)
@@ -127,6 +176,9 @@ def local_time_str():
 def humanize_event(event_type: str):
     emoji, label = EVENT_META.get(event_type, EVENT_META["unknown"])
     return emoji, label
+
+def is_admin(chat_id):
+    return ADMIN_ID and chat_id == ADMIN_ID
 
 def send_telegram_message(chat_id, text, reply_markup=None):
     try:
@@ -186,6 +238,7 @@ def main_menu_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Статистика игрока", callback_data="menu_stats")],
         [InlineKeyboardButton("⚙️ Настройки уведомлений", callback_data="menu_settings")],
+        [InlineKeyboardButton("💳 Купить / Price", callback_data="menu_pay")],
         [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         [InlineKeyboardButton("📖 Помощь", callback_data="menu_help")],
     ])
@@ -231,6 +284,13 @@ def price_text():
         f"💬 По вопросам покупки: @{DEV_USERNAME}"
     )
 
+_order_seq = 0
+
+def new_order_id():
+    global _order_seq
+    _order_seq += 1
+    return f"{int(time.time())}_{_order_seq}"
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     args = context.args
@@ -247,6 +307,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "nick": nick,
             "notify": default_notify(),
         }
+        banned.discard(player_id)
         save_bindings()
         with _status_cache_lock:
             _status_cache.pop(player_id, None)
@@ -304,7 +365,9 @@ async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         price_text(),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)]
+            [InlineKeyboardButton("💳 Купить / Price", callback_data="menu_pay")],
+            [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
+            [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         ]),
     )
 
@@ -413,11 +476,364 @@ def expire_stat_requests():
         if now - pending_stat_requests[req_id]["ts"] > 90:
             del pending_stat_requests[req_id]
 
+async def create_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+    args = context.args or []
+    plan = args[0].lower() if args else "forever"
+    if plan not in ("forever", "day"):
+        plan = "forever"
+    price = PRICE_FOREVER_RUB if plan == "forever" else PRICE_DAY_RUB
+    price_usd = PRICE_FOREVER_USD if plan == "forever" else PRICE_DAY_USD
+    plan_label = "♾️ Навсегда" if plan == "forever" else "📅 1 день"
+
+    player_id = "unknown"
+    nick = "Unknown"
+    found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
+    if found:
+        player_id, data = found[0]
+        nick = data.get("nick") or "Unknown"
+
+    oid = new_order_id()
+    orders[oid] = {
+        "id": oid,
+        "chat_id": chat_id,
+        "user_id": user.id,
+        "username": user.username or "",
+        "player_id": player_id,
+        "nick": nick,
+        "plan": plan,
+        "price_rub": price,
+        "price_usd": price_usd,
+        "status": "pending",
+        "ts": time.time(),
+    }
+    save_bindings()
+
+    await update.message.reply_text(
+        f"<b>🧾 Заказ создан</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+        f"📦 <b>План:</b> {plan_label}\n"
+        f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
+        f"👤 <b>Ник:</b> {nick}\n"
+        f"🆔 <b>ID:</b> <code>{player_id}</code>\n\n"
+        f"Переведи сумму и пришли чек разработчику @{DEV_USERNAME}.\n"
+        f"После проверки заказ будет подтверждён.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("💳 Показать реквизиты", callback_data=f"order_pay:{oid}")],
+            [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
+        ]),
+    )
+
+    if ADMIN_ID:
+        admin_text = (
+            f"<b>🆕 Новый заказ</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+            f"📦 <b>План:</b> {plan_label}\n"
+            f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
+            f"👤 <b>Ник:</b> {nick}\n"
+            f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
+            f"💬 <b>Chat ID:</b> <code>{chat_id}</code>\n"
+            f"🔗 <b>Юзер:</b> @{user.username or '—'}\n"
+            f"🕒 <b>Время:</b> {local_time_str()}"
+        )
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=admin_text,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Подтвердить оплату", callback_data=f"order_ok:{oid}")],
+                [InlineKeyboardButton("❌ Отклонить", callback_data=f"order_no:{oid}")],
+                [InlineKeyboardButton("💬 Ответить клиенту", callback_data=f"order_reply:{oid}")],
+            ]),
+        )
+    logger.info(f"Создан заказ {oid} chat_id={chat_id} plan={plan}")
+
+async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        await update.message.reply_text("❌ Команда только для администратора.")
+        return
+    await create_order(update, context)
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["reply_to"] = None
+    await update.message.reply_text("Отменено.")
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        await update.message.reply_text("❌ Команда только для администратора.")
+        return
+    lines = [f"<b>🛠 Админ-панель</b>", "━━━━━━━━━━━━━━━━━━"]
+    lines.append(f"👥 <b>Привязано:</b> {len(bindings)}")
+    lines.append(f"🚫 <b>Забанено:</b> {len(banned)}")
+    lines.append(f"🧾 <b>Заказов:</b> {len(orders)}")
+    lines.append("")
+    if bindings:
+        lines.append("<b>Аккаунты:</b>")
+        for pid, data in list(bindings.items())[:30]:
+            nick = data.get("nick") or "Unknown"
+            online_mark = "🟢" if online.get(pid) else "⚪"
+            ban_mark = " 🚫" if pid in banned else ""
+            lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+    else:
+        lines.append("Нет привязанных аккаунтов.")
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 Все аккаунты", callback_data="admin_all")],
+            [InlineKeyboardButton("🧾 Заказы", callback_data="admin_orders")],
+        ]),
+    )
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
     chat_id = query.message.chat_id
+
+    if data.startswith("order_pay:"):
+        oid = data.split(":", 1)[1]
+        order = orders.get(oid)
+        if not order:
+            await query.edit_message_text("❌ Заказ не найден.")
+            return
+        card_num = CARD_NUMBER.replace(" ", "")
+        formatted = " ".join(card_num[i:i+4] for i in range(0, len(card_num), 4))
+        await query.edit_message_text(
+            f"<b>💳 Реквизиты для оплаты</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+            f"💰 <b>Сумма:</b> {order['price_rub']} ₽\n"
+            f"🏦 <b>Банк:</b> {CARD_BANK}\n"
+            f"👤 <b>Получатель:</b> {CARD_HOLDER}\n"
+            f"💳 <b>Карта:</b>\n<code>{formatted}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"После перевода пришли чек @{DEV_USERNAME}.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Назад", callback_data=f"order_back:{oid}")],
+            ]),
+        )
+        return
+
+    if data.startswith("order_back:"):
+        oid = data.split(":", 1)[1]
+        order = orders.get(oid)
+        if not order:
+            return
+        await query.edit_message_text(
+            f"<b>🧾 Заказ</b> <code>{oid}</code>\n"
+            f"📦 {order['plan']} — {order['price_rub']} ₽\n"
+            f"Статус: <b>{order['status']}</b>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💳 Показать реквизиты", callback_data=f"order_pay:{oid}")],
+                [InlineKeyboardButton("🛡 FunPay", url=FUNPAY_URL)],
+            ]),
+        )
+        return
+
+    if data.startswith("order_ok:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        oid = data.split(":", 1)[1]
+        order = orders.get(oid)
+        if not order:
+            await query.edit_message_text("❌ Заказ не найден.")
+            return
+        order["status"] = "paid"
+        order["paid_at"] = time.time()
+        save_bindings()
+        await query.edit_message_text(
+            f"<b>✅ Заказ {oid} подтверждён</b>\n"
+            f"👤 {order['nick']} — <code>{order['player_id']}</code>\n"
+            f"📦 {order['plan']} — {order['price_rub']} ₽",
+            parse_mode="HTML",
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=order["chat_id"],
+                text=(
+                    f"<b>✅ Оплата подтверждена!</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+                    f"📦 <b>План:</b> {order['plan']}\n"
+                    f"💰 <b>Сумма:</b> {order['price_rub']} ₽\n\n"
+                    f"Спасибо! Скрипт активирован."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.error(f"Не смог уведомить клиента: {e}")
+        return
+
+    if data.startswith("order_no:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        oid = data.split(":", 1)[1]
+        order = orders.get(oid)
+        if not order:
+            await query.edit_message_text("❌ Заказ не найден.")
+            return
+        order["status"] = "rejected"
+        order["rejected_at"] = time.time()
+        save_bindings()
+        await query.edit_message_text(
+            f"<b>❌ Заказ {oid} отклонён</b>\n"
+            f"👤 {order['nick']} — <code>{order['player_id']}</code>",
+            parse_mode="HTML",
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=order["chat_id"],
+                text=(
+                    f"<b>❌ Оплата не подтверждена</b>\n"
+                    f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
+                    f"Напиши разработчику @{DEV_USERNAME} для уточнения."
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
+                ]),
+            )
+        except Exception as e:
+            logger.error(f"Не смог уведомить клиента: {e}")
+        return
+
+    if data.startswith("order_reply:"):
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        oid = data.split(":", 1)[1]
+        order = orders.get(oid)
+        if not order:
+            return
+        context.user_data["reply_to"] = oid
+        await query.edit_message_text(
+            f"<b>💬 Ответ клиенту</b>\n"
+            f"Заказ <code>{oid}</code>\n"
+            f"Клиент: <code>{order['chat_id']}</code>\n\n"
+            f"Отправь сообщение — оно уйдёт клиенту.\n"
+            f"Или /cancel — отмена.",
+            parse_mode="HTML",
+        )
+        return
+
+    if data == "admin_all":
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        lines = ["<b>📋 Все привязанные аккаунты</b>", "━━━━━━━━━━━━━━━━━━"]
+        if not bindings:
+            lines.append("Нет аккаунтов.")
+        else:
+            for pid, d in bindings.items():
+                nick = d.get("nick") or "Unknown"
+                online_mark = "🟢" if online.get(pid) else "⚪"
+                ban_mark = " 🚫" if pid in banned else ""
+                lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+        await query.edit_message_text(
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Назад", callback_data="admin_back")],
+            ]),
+        )
+        return
+
+    if data == "admin_orders":
+        if not is_admin(chat_id):
+            await query.answer("Нет доступа", show_alert=True)
+            return
+        lines = ["<b>🧾 Заказы</b>", "━━━━━━━━━━━━━━━━━━"]
+        if not orders:
+            lines.append("Нет заказов.")
+        else:
+            for oid, o in list(orders.items())[-20:]:
+                lines.append(
+                    f"<code>{oid}</code> — {o.get('plan')} — {o.get('price_rub')} ₽ — "
+                    f"<b>{o.get('status')}</b> — {o.get('nick')}"
+                )
+        await query.edit_message_text(
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Назад", callback_data="admin_back")],
+            ]),
+        )
+        return
+
+    if data == "admin_back":
+        if not is_admin(chat_id):
+            return
+        await query.edit_message_text(
+            "<b>🛠 Админ-панель</b>\nОткрой /admin снова.",
+            parse_mode="HTML",
+        )
+        return
+
+    if data == "menu_pay":
+        await query.edit_message_text(
+            "<b>💳 Способы оплаты</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Выбери удобный способ:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🛡 FunPay (безопасно)", url=FUNPAY_URL)],
+                [InlineKeyboardButton("💳 Прямой перевод на карту", callback_data="pay_card")],
+                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_main")],
+            ]),
+        )
+        return
+
+    if data == "pay_card":
+        card_num = CARD_NUMBER.replace(" ", "")
+        formatted = " ".join(card_num[i:i+4] for i in range(0, len(card_num), 4))
+        await query.edit_message_text(
+            f"<b>💳 Прямой перевод на карту</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🏦 <b>Банк:</b> {CARD_BANK}\n"
+            f"👤 <b>Получатель:</b> {CARD_HOLDER}\n"
+            f"💳 <b>Номер карты:</b>\n<code>{formatted}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"<b>⚠️ Важно:</b>\n"
+            f"• Переводи <b>точно</b> сумму из прайса\n"
+            f"• <b>Не указывай</b> комментарий к переводу\n"
+            f"• После перевода — напиши @{DEV_USERNAME}\n"
+            f"• Пришли <b>чек</b> и <b>свой игровой ID</b>\n\n"
+            f"<i>Номер карты — только для перевода. Не сохраняй его.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Я перевёл", callback_data="pay_done")],
+                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
+            ]),
+        )
+        return
+
+    if data == "pay_done":
+        await query.edit_message_text(
+            "<b>✅ Спасибо!</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Напиши разработчику и пришли:\n"
+            "• 📸 <b>чек</b> об оплате\n"
+            "• 🆔 <b>игровой ID</b>\n"
+            "• 📦 <b>что покупаешь</b> (Forever / 1 day)\n\n"
+            f"👤 @{DEV_USERNAME}",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
+                [InlineKeyboardButton("⬅️ Назад", callback_data="menu_pay")],
+            ]),
+        )
+        return
 
     if data == "menu_main":
         await query.edit_message_text(
@@ -543,6 +959,30 @@ async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_T
         await dev_command(update, context)
     elif text == "📖 Помощь":
         await help_command(update, context)
+        return
+
+    if is_admin(update.effective_chat.id):
+        oid = context.user_data.get("reply_to")
+        if oid and text and not text.startswith("/"):
+            order = orders.get(oid)
+            if order:
+                try:
+                    await context.bot.send_message(
+                        chat_id=order["chat_id"],
+                        text=(
+                            f"<b>💬 Сообщение от разработчика</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━\n"
+                            f"{text}"
+                        ),
+                        parse_mode="HTML",
+                    )
+                    await update.message.reply_text(
+                        f"✅ Отправлено клиенту <code>{order['chat_id']}</code>",
+                        parse_mode="HTML",
+                    )
+                except Exception as e:
+                    await update.message.reply_text(f"❌ Ошибка: {e}")
+                context.user_data["reply_to"] = None
 
 app = Flask(__name__)
 
@@ -559,6 +999,8 @@ def status():
     player_id = request.args.get("player_id", "")
     if not player_id:
         return jsonify({"error": "player_id required"}), 400
+    if player_id in banned:
+        return jsonify({"bound": False, "banned": True}), 200
     now = time.time()
     with _status_cache_lock:
         cached = _status_cache.get(player_id)
@@ -575,6 +1017,9 @@ def heartbeat():
     player_id = str(data.get("player_id", ""))
     if not player_id:
         return jsonify({"error": "player_id required"}), 400
+
+    if player_id in banned:
+        return jsonify({"ok": False, "banned": True}), 403
 
     was_offline = not online.get(player_id, False)
     last_seen[player_id] = time.time()
@@ -637,6 +1082,8 @@ def event():
 
     if not player_id:
         return jsonify({"error": "player_id required"}), 400
+    if player_id in banned:
+        return jsonify({"ok": False, "banned": True}), 403
     if player_id not in bindings:
         return jsonify({"error": "player not bound"}), 404
 
@@ -695,6 +1142,9 @@ if __name__ == "__main__":
         application.add_handler(CommandHandler("unlink", unlink_command))
         application.add_handler(CommandHandler("dev", dev_command))
         application.add_handler(CommandHandler("price", price_command))
+        application.add_handler(CommandHandler("testorder", testorder_command))
+        application.add_handler(CommandHandler("cancel", cancel_command))
+        application.add_handler(CommandHandler("admin", admin_command))
         application.add_handler(CallbackQueryHandler(button_callback))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bottom_buttons_handler))
         logger.info("Telegram бот запущен (polling)...")
