@@ -23,26 +23,24 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# ============ НАСТРОЙКИ ============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 PORT = int(os.environ.get("PORT", 10000))
 DATA_FILE = "bindings.json"
 DEV_USERNAME = "anarff0b1a"
 DEV_URL = f"https://t.me/{DEV_USERNAME}"
 
-# Цены
 PRICE_FOREVER_RUB = 149
 PRICE_DAY_RUB = 15
-USD_RATE = 90  # примерный курс, можно менять
+USD_RATE = 90
 PRICE_FOREVER_USD = round(PRICE_FOREVER_RUB / USD_RATE, 2)
 PRICE_DAY_USD = round(PRICE_DAY_RUB / USD_RATE, 2)
 
-# Часовой пояс для отображения времени (МСК = UTC+3)
 TIMEZONE_OFFSET_HOURS = 3
 
-# Heartbeat
 HEARTBEAT_TIMEOUT = 60
 WATCHDOG_INTERVAL = 15
+CACHE_TTL = 5
+REQUEST_TIMEOUT = 10
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -50,8 +48,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ============ ХРАНИЛИЩЕ ============
 bindings = {}
+pending_stat_requests = {}
+last_seen = {}
+online = {}
+left_notified = set()
 
 ALL_EVENTS = [
     ("kicked_or_error",  "⚠️ Кик / ошибка подключения"),
@@ -59,57 +60,6 @@ ALL_EVENTS = [
     ("teleport_started", "🌀 Телепортация"),
 ]
 
-pending_stat_requests = {}
-
-def default_notify():
-    return {ev: True for ev, _ in ALL_EVENTS}
-
-def load_bindings():
-    global bindings
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            converted = {}
-            for pid, val in raw.items():
-                if isinstance(val, dict):
-                    notify = val.get("notify") or default_notify()
-                    notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
-                    converted[str(pid)] = {
-                        "chat_id": val.get("chat_id"),
-                        "nick": val.get("nick", "Unknown"),
-                        "notify": notify,
-                    }
-                else:
-                    converted[str(pid)] = {
-                        "chat_id": val,
-                        "nick": "Unknown",
-                        "notify": default_notify(),
-                    }
-            bindings = converted
-            logger.info(f"Загружено привязок: {len(bindings)}")
-        except Exception as e:
-            logger.error(f"Ошибка загрузки привязок: {e}")
-            bindings = {}
-
-def save_bindings():
-    try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(bindings, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logger.error(f"Ошибка сохранения привязок: {e}")
-
-def local_time_str():
-    now_utc = datetime.now(timezone.utc)
-    local = now_utc + timedelta(hours=TIMEZONE_OFFSET_HOURS)
-    return local.strftime("%H:%M:%S")
-
-# ============ HEARTBEAT ============
-last_seen = {}
-online = {}
-left_notified = set()
-
-# ============ СОБЫТИЯ ============
 EVENT_META = {
     "kicked_or_error":  ("⚠️", "Кик / ошибка подключения"),
     "died":             ("💀", "Персонаж погиб"),
@@ -117,11 +67,67 @@ EVENT_META = {
     "unknown":          ("❔", "Неизвестное событие"),
 }
 
+_bindings_lock = threading.Lock()
+_status_cache = {}
+_status_cache_lock = threading.Lock()
+
+def default_notify():
+    return {ev: True for ev, _ in ALL_EVENTS}
+
+def _safe_int(val, default=0):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+def load_bindings():
+    global bindings
+    if not os.path.exists(DATA_FILE):
+        return
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        converted = {}
+        for pid, val in raw.items():
+            if isinstance(val, dict):
+                notify = val.get("notify") or default_notify()
+                notify = {ev: notify.get(ev, True) for ev, _ in ALL_EVENTS}
+                converted[str(pid)] = {
+                    "chat_id": val.get("chat_id"),
+                    "nick": val.get("nick", "Unknown"),
+                    "notify": notify,
+                }
+            else:
+                converted[str(pid)] = {
+                    "chat_id": val,
+                    "nick": "Unknown",
+                    "notify": default_notify(),
+                }
+        bindings = converted
+        logger.info(f"Загружено привязок: {len(bindings)}")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки привязок: {e}")
+        bindings = {}
+
+def save_bindings():
+    with _bindings_lock:
+        try:
+            tmp = DATA_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(bindings, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, DATA_FILE)
+        except Exception as e:
+            logger.error(f"Ошибка сохранения привязок: {e}")
+
+def local_time_str():
+    now_utc = datetime.now(timezone.utc)
+    local = now_utc + timedelta(hours=TIMEZONE_OFFSET_HOURS)
+    return local.strftime("%H:%M:%S")
+
 def humanize_event(event_type: str):
     emoji, label = EVENT_META.get(event_type, EVENT_META["unknown"])
     return emoji, label
 
-# ============ TELEGRAM ============
 def send_telegram_message(chat_id, text, reply_markup=None):
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -129,6 +135,7 @@ def send_telegram_message(chat_id, text, reply_markup=None):
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
+            "disable_web_page_preview": True,
         }
         if reply_markup:
             payload_dict["reply_markup"] = reply_markup
@@ -136,7 +143,7 @@ def send_telegram_message(chat_id, text, reply_markup=None):
         req = urllib.request.Request(
             url, data=payload, headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             resp.read()
         return True
     except Exception as e:
@@ -147,16 +154,13 @@ def notify_player(player_id, event_type, game="SPTS"):
     data = bindings.get(player_id)
     if not data:
         return False
-
     notify_cfg = data.get("notify") or {}
     if not notify_cfg.get(event_type, True):
         logger.info(f"Уведомление {event_type} отключено для player_id={player_id}")
         return True
-
     chat_id = data["chat_id"]
     nick = data.get("nick") or "Unknown"
     emoji, label = humanize_event(event_type)
-
     text = (
         f"<b>{emoji} {label}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -168,7 +172,6 @@ def notify_player(player_id, event_type, game="SPTS"):
     return send_telegram_message(chat_id, text)
 
 def bottom_keyboard():
-    """Постоянная нижняя клавиатура — всегда видна."""
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton("📊 Статистика"), KeyboardButton("⚙️ Настройки")],
@@ -218,7 +221,6 @@ def choose_account_keyboard(chat_id, action):
         )])
     return InlineKeyboardMarkup(rows)
 
-# ============ ЦЕНЫ ============
 def price_text():
     return (
         "<b>💎 Price — SPTS Script</b>\n"
@@ -229,7 +231,6 @@ def price_text():
         f"💬 По вопросам покупки: @{DEV_USERNAME}"
     )
 
-# ============ КОМАНДЫ ============
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     args = context.args
@@ -247,6 +248,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "notify": default_notify(),
         }
         save_bindings()
+        with _status_cache_lock:
+            _status_cache.pop(player_id, None)
 
         await update.message.reply_text(
             f"<b>✅ Привязка успешна!</b>\n"
@@ -328,6 +331,9 @@ async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         del bindings[pid]
     if to_remove:
         save_bindings()
+        with _status_cache_lock:
+            for pid in to_remove:
+                _status_cache.pop(pid, None)
         await update.message.reply_text(
             f"<b>✅ Отвязано аккаунтов:</b> {len(to_remove)}",
             parse_mode="HTML",
@@ -387,7 +393,6 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=bottom_keyboard(),
             )
 
-# ============ ЗАПРОС СТАТИСТИКИ ============
 async def request_stats(chat_id, player_id, message_obj):
     req_id = f"{player_id}_{int(time.time() * 1000)}"
     pending_stat_requests[req_id] = {
@@ -408,7 +413,6 @@ def expire_stat_requests():
         if now - pending_stat_requests[req_id]["ts"] > 90:
             del pending_stat_requests[req_id]
 
-# ============ CALLBACK ============
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -527,7 +531,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(reply_markup=settings_keyboard(pid))
         return
 
-# ============ ОБРАБОТКА НИЖНИХ КНОПОК ============
 async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
     if text == "📊 Статистика":
@@ -541,7 +544,6 @@ async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_T
     elif text == "📖 Помощь":
         await help_command(update, context)
 
-# ============ FLASK ============
 app = Flask(__name__)
 
 @app.route("/")
@@ -557,7 +559,15 @@ def status():
     player_id = request.args.get("player_id", "")
     if not player_id:
         return jsonify({"error": "player_id required"}), 400
-    return jsonify({"bound": player_id in bindings}), 200
+    now = time.time()
+    with _status_cache_lock:
+        cached = _status_cache.get(player_id)
+        if cached and now - cached["ts"] < CACHE_TTL:
+            return jsonify({"bound": cached["bound"]}), 200
+    bound = player_id in bindings
+    with _status_cache_lock:
+        _status_cache[player_id] = {"bound": bound, "ts": now}
+    return jsonify({"bound": bound}), 200
 
 @app.route("/heartbeat", methods=["POST"])
 def heartbeat():
@@ -640,7 +650,6 @@ def event():
     else:
         return jsonify({"error": "failed to send"}), 500
 
-# ============ WATCHDOG ============
 def watchdog_loop():
     logger.info(f"Watchdog запущен (timeout={HEARTBEAT_TIMEOUT}s, interval={WATCHDOG_INTERVAL}s)")
     while True:
@@ -656,15 +665,14 @@ def watchdog_loop():
                         left_notified.add(player_id)
                         logger.info(
                             f"Watchdog: player_id={player_id} пропал "
-                            f"(last seen {now - ts:.1f}s ago, timeout={HEARTBEAT_TIMEOUT}s) — уведомление не шлём"
+                            f"(last seen {now - ts:.1f}s ago, timeout={HEARTBEAT_TIMEOUT}s)"
                         )
         except Exception as e:
             logger.error(f"Ошибка watchdog: {e}")
 
-# ============ ЗАПУСК ============
 def run_flask():
     logger.info(f"Flask сервер запущен на порту {PORT}")
-    app.run(host="0.0.0.0", port=PORT, use_reloader=False)
+    app.run(host="0.0.0.0", port=PORT, use_reloader=False, threaded=True)
 
 if __name__ == "__main__":
     load_bindings()
@@ -673,7 +681,7 @@ if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
 
     if not TELEGRAM_TOKEN:
-        logger.error("TELEGRAM_TOKEN не задан! Установи переменную окружения.")
+        logger.error("TELEGRAM_TOKEN не задан!")
     else:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -688,7 +696,6 @@ if __name__ == "__main__":
         application.add_handler(CommandHandler("dev", dev_command))
         application.add_handler(CommandHandler("price", price_command))
         application.add_handler(CallbackQueryHandler(button_callback))
-        # Нижние кнопки — обрабатываем текстовые сообщения
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bottom_buttons_handler))
         logger.info("Telegram бот запущен (polling)...")
         application.run_polling(allowed_updates=Update.ALL_TYPES)
