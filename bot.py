@@ -81,9 +81,8 @@ _bindings_lock = threading.Lock()
 _status_cache = {}
 _status_cache_lock = threading.Lock()
 
-def default_notify():
-    return {ev: True for ev, _ in ALL_EVENTS}
-    SUFFIXES = [
+# ================= NUMBER FORMATTING =================
+SUFFIXES = [
     ("K", 1e3), ("M", 1e6), ("B", 1e9), ("T", 1e12),
     ("Qa", 1e15), ("Qi", 1e18), ("Sx", 1e21), ("Sp", 1e24),
     ("Oc", 1e27), ("No", 1e30), ("Dc", 1e33), ("Ud", 1e36),
@@ -103,6 +102,9 @@ def format_num(val):
         if abs_num >= mult:
             return f"{sign}{abs_num / mult:.2f}{suf}"
     return f"{sign}{int(abs_num)}"
+
+def default_notify():
+    return {ev: True for ev, _ in ALL_EVENTS}
 
 def _safe_int(val, default=0):
     try:
@@ -1379,7 +1381,10 @@ def stat_response():
     pp = format_num(data.get("pp", 0))
 
     req = pending_stat_requests.pop(req_id, None)
-        logger.info(f"stat_response: fs={fs} bt={bt} pp={pp} (raw: {data.get('fs')}, {data.get('bt')}, {data.get('pp')})")
+    logger.info(
+        f"stat_response: fs={fs} bt={bt} pp={pp} "
+        f"(raw: {data.get('fs')}, {data.get('bt')}, {data.get('pp')})"
+    )
     if not req:
         return jsonify({"error": "unknown request_id"}), 404
 
