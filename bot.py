@@ -51,9 +51,10 @@ HEARTBEAT_TIMEOUT = 60
 WATCHDOG_INTERVAL = 15
 CACHE_TTL = 5
 REQUEST_TIMEOUT = 10
-STAT_REQUEST_TTL = 95        # сколько секунд ждём ответ со статистикой
-STAT_TIMEOUT_ONLINE = 25     # если игрок в сети — ждём 25 сек, потом пишем что не ответил
-STAT_TIMEOUT_OFFLINE = 95    # если игрока нет в сети — ждём до конца TTL
+STAT_REQUEST_TTL = 150       # сколько секунд заявка на статистику остаётся активной
+STAT_TIMEOUT_ONLINE = 30     # если игрок в сети — через 30 сек пишем, что пока не ответил (заявка ещё жива)
+STAT_TIMEOUT_OFFLINE = 110   # если игрока нет в сети — пишем предупреждение, но ждём до конца TTL
+DIRECT_STAT_COOLDOWN = 5     # не чаще раза в N сек шлём статистику без активной заявки (защита от дублей)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -64,6 +65,8 @@ logger = logging.getLogger(__name__)
 bindings = {}
 banned = set()
 pending_stat_requests = {}
+_stat_done = {}          # req_id -> время, когда заявку уже обработали (чтобы Redis не воскрешал её)
+_last_direct_stat = {}   # player_id -> время последней отправки статистики без заявки
 last_seen = {}
 online = {}
 left_notified = set()
@@ -101,8 +104,10 @@ def esc(value):
 
 
 def format_num(val):
+    if val is None:
+        return "0"
     try:
-        num = float(val)
+        num = float(str(val).replace(",", "."))
     except (TypeError, ValueError):
         return str(val)
     if num == 0:
@@ -276,13 +281,20 @@ def _load_pending_from_redis():
     try:
         data = json.loads(raw["result"])
         if isinstance(data, dict):
+            now = time.time()
             with _pending_lock:
                 for k, v in data.items():
-                    if isinstance(v, dict):
-                        # локальная запись свежее? оставляем ту, что новее
-                        cur = pending_stat_requests.get(k)
-                        if not cur or (v.get("ts", 0) > cur.get("ts", 0)):
-                            pending_stat_requests[k] = v
+                    if not isinstance(v, dict):
+                        continue
+                    # уже отвечали на эту заявку или она протухла — не воскрешаем
+                    if k in _stat_done:
+                        continue
+                    if now - v.get("ts", 0) > STAT_REQUEST_TTL:
+                        continue
+                    # локальная запись свежее? оставляем ту, что новее
+                    cur = pending_stat_requests.get(k)
+                    if not cur or (v.get("ts", 0) > cur.get("ts", 0)):
+                        pending_stat_requests[k] = v
     except Exception as e:
         logger.error(f"pending redis parse error: {e}")
 
@@ -312,7 +324,11 @@ def expire_stat_requests():
         for req_id in list(pending_stat_requests.keys()):
             if now - pending_stat_requests[req_id].get("ts", 0) > STAT_REQUEST_TTL:
                 del pending_stat_requests[req_id]
+                _stat_done[req_id] = now
                 changed = True
+        for rid in list(_stat_done.keys()):
+            if now - _stat_done[rid] > STAT_REQUEST_TTL:
+                del _stat_done[rid]
     if changed:
         _save_pending_to_redis()
 
@@ -715,23 +731,35 @@ async def request_stats(chat_id, player_id, message_obj):
 
 
 def _notify_stat_timeout(req_id):
+    # Важно: заявку НЕ удаляем — только предупреждаем. Если скрипт ответит позже
+    # (в пределах STAT_REQUEST_TTL), статистика всё равно придёт.
     with _pending_lock:
-        req = pending_stat_requests.pop(req_id, None)
-    if not req:
-        return
+        req = pending_stat_requests.get(req_id)
+        if not req or req.get("notified"):
+            return
+        req["notified"] = True
+        snapshot = dict(req)
     _save_pending_to_redis()
-    chat_id = req.get("chat_id")
-    player_id = req.get("player_id")
+    chat_id = snapshot.get("chat_id")
+    player_id = snapshot.get("player_id")
     nick = (bindings.get(player_id) or {}).get("nick", "Unknown")
-    logger.info(f"stat timeout: req_id={req_id} player_id={player_id} chat_id={chat_id}")
+    left = max(0, int(STAT_REQUEST_TTL - (time.time() - snapshot.get("ts", time.time()))))
+    logger.info(
+        f"stat timeout warning: req_id={req_id} player_id={player_id} "
+        f"chat_id={chat_id} ttl_left={left}"
+    )
+    if _player_online(player_id):
+        reason = "Скрипт в игре не ответил на запрос (проверь, что запущена свежая версия скрипта)."
+    else:
+        reason = "Игрок не в сети: нет сигнала от скрипта (игра закрыта или скрипт не запущен)."
     send_telegram_message(
         chat_id,
-        f"<b>⌛ Статистика не пришла</b>\n"
+        f"<b>⌛ Статистика пока не пришла</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>Ник:</b> {esc(nick)}\n"
         f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n\n"
-        f"Игрок не в игре, скрипт не запущен или не отвечает на запрос.\n"
-        f"Запусти скрипт в игре и запроси статистику снова.",
+        f"{reason}\n"
+        f"Заявка ещё активна {left} сек — если скрипт ответит, статистика придёт автоматически.",
     )
 
 
@@ -1542,8 +1570,9 @@ def heartbeat():
     pending = []
     with _pending_lock:
         for req_id, req in list(pending_stat_requests.items()):
-            if req.get("player_id") == player_id:
+            if str(req.get("player_id", "")) == player_id:
                 pending.append(req_id)
+    pending.sort(key=lambda rid: pending_stat_requests.get(rid, {}).get("ts", 0))
 
     nick = data.get("nick")
     if nick and player_id in bindings:
@@ -1560,40 +1589,75 @@ def heartbeat():
 @app.route("/stat_response", methods=["POST"])
 def stat_response():
     data = request.get_json(silent=True) or {}
-    req_id = str(data.get("request_id", ""))
+    if not isinstance(data, dict):
+        data = {}
+    req_id = str(data.get("request_id") or data.get("req_id") or "")
     player_id = str(data.get("player_id", ""))
     fs = format_num(data.get("fs", 0))
     bt = format_num(data.get("bt", 0))
     pp = format_num(data.get("pp", 0))
 
+    logger.info(
+        f"stat_response: request_id={req_id!r} player_id={player_id!r} "
+        f"fs={data.get('fs')!r} bt={data.get('bt')!r} pp={data.get('pp')!r}"
+    )
+
     # подтягиваем заявки из Redis и ищем нужную (по request_id, иначе — самая старая для этого игрока)
     _load_pending_from_redis()
     req = None
+    matched_by = None
+    already_done = False
     with _pending_lock:
-        req = pending_stat_requests.pop(req_id, None)
-        if req is None and player_id:
+        now = time.time()
+        if req_id and req_id in pending_stat_requests:
+            req = pending_stat_requests.pop(req_id)
+            _stat_done[req_id] = now
+            matched_by = "request_id"
+        elif player_id:
             candidates = [
                 (rid, r) for rid, r in pending_stat_requests.items()
-                if r.get("player_id") == player_id
+                if str(r.get("player_id", "")) == player_id
             ]
             if candidates:
                 candidates.sort(key=lambda pair: pair[1].get("ts", 0))
                 rid, req = candidates[0]
                 pending_stat_requests.pop(rid, None)
-                logger.warning(
-                    f"stat_response: request_id={req_id!r} не найден, сматчил по player_id={player_id} -> {rid}"
-                )
+                _stat_done[rid] = now
+                if req_id:
+                    _stat_done[req_id] = now
+                matched_by = f"player_id->{rid}"
+        if req_id and req_id in _stat_done:
+            already_done = True
     _save_pending_to_redis()
 
-    logger.info(
-        f"stat_response: fs={fs} bt={bt} pp={pp} "
-        f"(raw: {data.get('fs')}, {data.get('bt')}, {data.get('pp')}, player_id={player_id})"
-    )
+    # Дубликат ответа (например, скрипт повторил отправку) — не шлём сообщение ещё раз
+    if not req and already_done:
+        logger.info(f"stat_response: дубликат request_id={req_id!r}, игнорирую")
+        return jsonify({"ok": True, "duplicate": True}), 200
+
+    # Заявки нет (протухла/потерялась при рестарте/несколько инстансов без Redis):
+    # всё равно отправляем статистику в чат, привязанный к игроку.
+    if not req and player_id:
+        bound = bindings.get(player_id)
+        if bound and bound.get("chat_id") is not None:
+            now = time.time()
+            last = _last_direct_stat.get(player_id, 0)
+            if now - last >= DIRECT_STAT_COOLDOWN:
+                _last_direct_stat[player_id] = now
+                req = {"chat_id": bound["chat_id"], "player_id": player_id}
+                matched_by = "binding"
+            else:
+                logger.info(f"stat_response: прямой ответ для {player_id} подавлен (cooldown)")
+                return jsonify({"ok": True, "duplicate": True}), 200
+
     if not req:
+        logger.warning(f"stat_response: нет заявки и нет привязки для player_id={player_id!r}")
         return jsonify({"error": "unknown request_id"}), 404
 
+    logger.info(f"stat_response: matched by {matched_by}")
+
     chat_id = req["chat_id"]
-    pid = req.get("player_id") or player_id
+    pid = str(req.get("player_id") or player_id)
     nick = (bindings.get(pid) or {}).get("nick", "Unknown")
 
     text = (
