@@ -5,7 +5,9 @@ import threading
 import logging
 import time
 import urllib.request
+import urllib.error
 import urllib.parse
+import html as html_lib
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 from telegram import (
@@ -49,6 +51,9 @@ HEARTBEAT_TIMEOUT = 60
 WATCHDOG_INTERVAL = 15
 CACHE_TTL = 5
 REQUEST_TIMEOUT = 10
+STAT_REQUEST_TTL = 95        # сколько секунд ждём ответ со статистикой
+STAT_TIMEOUT_ONLINE = 25     # если игрок в сети — ждём 25 сек, потом пишем что не ответил
+STAT_TIMEOUT_OFFLINE = 95    # если игрока нет в сети — ждём до конца TTL
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -80,6 +85,7 @@ EVENT_META = {
 _bindings_lock = threading.Lock()
 _status_cache = {}
 _status_cache_lock = threading.Lock()
+_pending_lock = threading.Lock()
 
 # ================= NUMBER FORMATTING =================
 SUFFIXES = [
@@ -88,6 +94,11 @@ SUFFIXES = [
     ("Oc", 1e27), ("No", 1e30), ("Dc", 1e33), ("Ud", 1e36),
     ("Dd", 1e39), ("Td", 1e42), ("Qd", 1e45), ("QA", 1e48),
 ]
+
+
+def esc(value):
+    return html_lib.escape(str(value if value is not None else ""), quote=False)
+
 
 def format_num(val):
     try:
@@ -103,14 +114,17 @@ def format_num(val):
             return f"{sign}{abs_num / mult:.2f}{suf}"
     return f"{sign}{int(abs_num)}"
 
+
 def default_notify():
     return {ev: True for ev, _ in ALL_EVENTS}
+
 
 def _safe_int(val, default=0):
     try:
         return int(val)
     except (TypeError, ValueError):
         return default
+
 
 def update_usd_rate(force=False):
     global USD_RATE, PRICE_FOREVER_USD, PRICE_DAY_USD
@@ -139,12 +153,14 @@ def update_usd_rate(force=False):
         logger.warning(f"USD rate fetch failed: {e}")
     return USD_RATE
 
+
 def calc_day_price(days: int):
     days = max(1, int(days))
     rub = PRICE_DAY_RUB * days
     rate = update_usd_rate()
     usd = round(rub / rate, 2)
     return rub, usd, days
+
 
 UPSTASH_URL = (
     os.environ.get("UPSTASH_URL")
@@ -156,6 +172,7 @@ UPSTASH_TOKEN = (
     or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
     or ""
 )
+
 
 def _redis_cmd(cmd, *args):
     if not UPSTASH_URL or not UPSTASH_TOKEN:
@@ -171,6 +188,7 @@ def _redis_cmd(cmd, *args):
     except Exception as e:
         logger.error(f"Redis error ({cmd}): {e}")
         return None
+
 
 def load_bindings():
     global bindings, banned, orders
@@ -222,6 +240,7 @@ def load_bindings():
         except Exception as e:
             logger.error(f"Файл битый: {e}")
 
+
 def save_bindings():
     with _bindings_lock:
         data = json.dumps({
@@ -242,17 +261,76 @@ def save_bindings():
         except Exception as e:
             logger.error(f"File save error: {e}")
 
+
+# ================= PENDING STAT REQUESTS (memory + Redis) =================
+PENDING_REDIS_KEY = "spts_pending_stats"
+
+
+def _load_pending_from_redis():
+    """Подтягиваем заявки на статистику из Redis (переживают перезапуск/несколько инстансов)."""
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return
+    raw = _redis_cmd("get", PENDING_REDIS_KEY)
+    if not raw or not raw.get("result"):
+        return
+    try:
+        data = json.loads(raw["result"])
+        if isinstance(data, dict):
+            with _pending_lock:
+                for k, v in data.items():
+                    if isinstance(v, dict):
+                        # локальная запись свежее? оставляем ту, что новее
+                        cur = pending_stat_requests.get(k)
+                        if not cur or (v.get("ts", 0) > cur.get("ts", 0)):
+                            pending_stat_requests[k] = v
+    except Exception as e:
+        logger.error(f"pending redis parse error: {e}")
+
+
+def _save_pending_to_redis():
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return
+    try:
+        with _pending_lock:
+            data = json.dumps(pending_stat_requests)
+        _redis_cmd("set", PENDING_REDIS_KEY, data)
+    except Exception as e:
+        logger.error(f"pending redis save error: {e}")
+
+
+def _player_online(player_id):
+    ts = last_seen.get(player_id)
+    if not ts:
+        return False
+    return bool(online.get(player_id, False)) and (time.time() - ts) <= HEARTBEAT_TIMEOUT
+
+
+def expire_stat_requests():
+    now = time.time()
+    changed = False
+    with _pending_lock:
+        for req_id in list(pending_stat_requests.keys()):
+            if now - pending_stat_requests[req_id].get("ts", 0) > STAT_REQUEST_TTL:
+                del pending_stat_requests[req_id]
+                changed = True
+    if changed:
+        _save_pending_to_redis()
+
+
 def local_time_str():
     now_utc = datetime.now(timezone.utc)
     local = now_utc + timedelta(hours=TIMEZONE_OFFSET_HOURS)
     return local.strftime("%H:%M:%S")
 
+
 def humanize_event(event_type: str):
     emoji, label = EVENT_META.get(event_type, EVENT_META["unknown"])
     return emoji, label
 
+
 def is_admin(chat_id):
     return ADMIN_ID and chat_id == ADMIN_ID
+
 
 def send_telegram_message(chat_id, text, reply_markup=None):
     try:
@@ -269,12 +347,22 @@ def send_telegram_message(chat_id, text, reply_markup=None):
         req = urllib.request.Request(
             url, data=payload, headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-            resp.read()
-        return True
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                resp.read()
+            return True
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            logger.error(f"Telegram API error {e.code}: {body}")
+            return False
     except Exception as e:
         logger.error(f"Ошибка отправки в Telegram: {e}")
         return False
+
 
 def notify_player(player_id, event_type, game="SPTS"):
     data = bindings.get(player_id)
@@ -288,14 +376,15 @@ def notify_player(player_id, event_type, game="SPTS"):
     nick = data.get("nick") or "Unknown"
     emoji, label = humanize_event(event_type)
     text = (
-        f"<b>{emoji} {label}</b>\n"
+        f"<b>{emoji} {esc(label)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎮 <b>Игра:</b> {game}\n"
-        f"👤 <b>Ник:</b> {nick}\n"
-        f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
+        f"🎮 <b>Игра:</b> {esc(game)}\n"
+        f"👤 <b>Ник:</b> {esc(nick)}\n"
+        f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n"
         f"🕒 <b>Время:</b> {local_time_str()}"
     )
     return send_telegram_message(chat_id, text)
+
 
 def bottom_keyboard():
     return ReplyKeyboardMarkup(
@@ -307,6 +396,7 @@ def bottom_keyboard():
         resize_keyboard=True,
         is_persistent=True,
     )
+
 
 def admin_keyboard():
     return ReplyKeyboardMarkup(
@@ -321,6 +411,7 @@ def admin_keyboard():
         is_persistent=True,
     )
 
+
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Статистика игрока", callback_data="menu_stats")],
@@ -329,6 +420,7 @@ def main_menu_keyboard():
         [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         [InlineKeyboardButton("📖 Помощь", callback_data="menu_help")],
     ])
+
 
 def settings_keyboard(player_id):
     data = bindings.get(player_id)
@@ -348,6 +440,7 @@ def settings_keyboard(player_id):
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="menu_main")])
     return InlineKeyboardMarkup(rows)
 
+
 def choose_account_keyboard(chat_id, action):
     found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
     if len(found) <= 1:
@@ -360,6 +453,7 @@ def choose_account_keyboard(chat_id, action):
             callback_data=f"{action}:{pid}"
         )])
     return InlineKeyboardMarkup(rows)
+
 
 def price_text():
     rate = update_usd_rate()
@@ -377,12 +471,15 @@ def price_text():
         f"💬 По вопросам: @{DEV_USERNAME}"
     )
 
+
 _order_seq = 0
+
 
 def new_order_id():
     global _order_seq
     _order_seq += 1
     return f"{int(time.time())}_{_order_seq}"
+
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -409,8 +506,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"<b>✅ Привязка успешна!</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>Ник:</b> {nick}\n"
-            f"🆔 <b>Игровой ID:</b> <code>{player_id}</code>\n\n"
+            f"👤 <b>Ник:</b> {esc(nick)}\n"
+            f"🆔 <b>Игровой ID:</b> <code>{esc(player_id)}</code>\n\n"
             f"Теперь ты будешь получать уведомления о кике/ошибке подключения и других событиях.\n"
             f"Кнопки внизу — для быстрого доступа 👇",
             parse_mode="HTML",
@@ -425,6 +522,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             reply_markup=kb,
         )
+
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -444,6 +542,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=kb,
     )
 
+
 async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"<b>💬 Связь с разработчиком</b>\n"
@@ -456,6 +555,7 @@ async def dev_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]),
     )
 
+
 async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         price_text(),
@@ -465,6 +565,7 @@ async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("💬 Написать разработчику", url=DEV_URL)],
         ]),
     )
+
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -476,16 +577,19 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             for pid, d in bindings.items():
                 nick = d.get("nick") or "Unknown"
-                online_mark = "🟢" if online.get(pid) else "⚪"
+                is_on = _player_online(pid)
+                online_mark = "🟢" if is_on else "⚪"
                 ban_mark = " 🚫" if pid in banned else ""
-                lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+                lines.append(f"{online_mark} <b>{esc(nick)}</b> — <code>{esc(pid)}</code>{ban_mark}")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
         return
     found = [(pid, data) for pid, data in bindings.items() if data.get("chat_id") == chat_id]
     if found:
         lines = ["<b>✅ Привязанные аккаунты:</b>", "━━━━━━━━━━━━━━━━━━"]
         for pid, data in found:
-            lines.append(f"👤 <b>{data.get('nick') or 'Unknown'}</b> — <code>{pid}</code>")
+            is_on = _player_online(pid)
+            online_mark = "🟢 в игре" if is_on else "⚪ не в сети"
+            lines.append(f"👤 <b>{esc(data.get('nick') or 'Unknown')}</b> — <code>{esc(pid)}</code> — {online_mark}")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
     else:
         await update.message.reply_text(
@@ -494,6 +598,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             reply_markup=kb,
         )
+
 
 async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -518,6 +623,7 @@ async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=kb,
         )
 
+
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     kb = choose_account_keyboard(chat_id, "settings")
@@ -533,7 +639,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = found[0][0]
             await update.message.reply_text(
                 f"<b>⚙️ Настройки уведомлений</b>\n"
-                f"👤 <b>{found[0][1].get('nick') or 'Unknown'}</b> — <code>{pid}</code>\n\n"
+                f"👤 <b>{esc(found[0][1].get('nick') or 'Unknown')}</b> — <code>{esc(pid)}</code>\n\n"
                 f"Нажми, чтобы включить/выключить:",
                 parse_mode="HTML",
                 reply_markup=settings_keyboard(pid),
@@ -544,6 +650,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
                 reply_markup=admin_keyboard() if is_admin(chat_id) else bottom_keyboard(),
             )
+
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -565,25 +672,68 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=admin_keyboard() if is_admin(chat_id) else bottom_keyboard(),
             )
 
+
 async def request_stats(chat_id, player_id, message_obj):
     req_id = f"{player_id}_{int(time.time() * 1000)}"
-    pending_stat_requests[req_id] = {
+    entry = {
         "chat_id": chat_id,
         "player_id": player_id,
         "ts": time.time(),
     }
-    await message_obj.reply_text(
-        f"<b>⏳ Запрос отправлен...</b>\n"
-        f"Ждём ответа от игрока <code>{player_id}</code>.\n"
-        f"Если игрок в игре — ответ придёт в течение 10 секунд.",
-        parse_mode="HTML",
+    with _pending_lock:
+        pending_stat_requests[req_id] = entry
+    _save_pending_to_redis()
+
+    is_online = _player_online(player_id)
+    nick = (bindings.get(player_id) or {}).get("nick", "Unknown")
+
+    if is_online:
+        text = (
+            f"<b>⏳ Запрос отправлен...</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Ник:</b> {esc(nick)}\n"
+            f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n"
+            f"🟢 Игрок в игре — статистика придёт в течение ~10 секунд."
+        )
+        delay = STAT_TIMEOUT_ONLINE
+    else:
+        text = (
+            f"<b>⏳ Запрос создан...</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Ник:</b> {esc(nick)}\n"
+            f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n"
+            f"⚪ Игрок сейчас не в сети (нет сигнала от скрипта).\n"
+            f"Как только он зайдёт в игру со скриптом — статистика придёт (ждём до {STAT_REQUEST_TTL} сек)."
+        )
+        delay = STAT_TIMEOUT_OFFLINE
+
+    await message_obj.reply_text(text, parse_mode="HTML")
+
+    timer = threading.Timer(delay, _notify_stat_timeout, args=(req_id,))
+    timer.daemon = True
+    timer.start()
+
+
+def _notify_stat_timeout(req_id):
+    with _pending_lock:
+        req = pending_stat_requests.pop(req_id, None)
+    if not req:
+        return
+    _save_pending_to_redis()
+    chat_id = req.get("chat_id")
+    player_id = req.get("player_id")
+    nick = (bindings.get(player_id) or {}).get("nick", "Unknown")
+    logger.info(f"stat timeout: req_id={req_id} player_id={player_id} chat_id={chat_id}")
+    send_telegram_message(
+        chat_id,
+        f"<b>⌛ Статистика не пришла</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>Ник:</b> {esc(nick)}\n"
+        f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n\n"
+        f"Игрок не в игре, скрипт не запущен или не отвечает на запрос.\n"
+        f"Запусти скрипт в игре и запроси статистику снова.",
     )
 
-def expire_stat_requests():
-    now = time.time()
-    for req_id in list(pending_stat_requests.keys()):
-        if now - pending_stat_requests[req_id]["ts"] > 90:
-            del pending_stat_requests[req_id]
 
 def build_order(chat_id, user_id, username, plan, days, price_rub, price_usd):
     player_id = "unknown"
@@ -610,6 +760,7 @@ def build_order(chat_id, user_id, username, plan, days, price_rub, price_usd):
     save_bindings()
     return oid, player_id, nick
 
+
 async def create_order_from_message(message, user_id, username, plan="forever", days=1):
     chat_id = message.chat_id
     if plan == "forever":
@@ -635,8 +786,8 @@ async def create_order_from_message(message, user_id, username, plan="forever", 
         f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
         f"📦 <b>План:</b> {plan_label}\n"
         f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
-        f"👤 <b>Ник:</b> {nick}\n"
-        f"🆔 <b>ID:</b> <code>{player_id}</code>\n\n"
+        f"👤 <b>Ник:</b> {esc(nick)}\n"
+        f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n\n"
         f"Выбери способ оплаты:",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
@@ -652,10 +803,10 @@ async def create_order_from_message(message, user_id, username, plan="forever", 
             f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
             f"📦 <b>План:</b> {plan_label}\n"
             f"💰 <b>Сумма:</b> {price} ₽ / ${price_usd}\n"
-            f"👤 <b>Ник:</b> {nick}\n"
-            f"🆔 <b>ID:</b> <code>{player_id}</code>\n"
+            f"👤 <b>Ник:</b> {esc(nick)}\n"
+            f"🆔 <b>ID:</b> <code>{esc(player_id)}</code>\n"
             f"💬 <b>Chat ID:</b> <code>{chat_id}</code>\n"
-            f"🔗 <b>Юзер:</b> @{username or '—'}\n"
+            f"🔗 <b>Юзер:</b> @{esc(username or '—')}\n"
             f"🕒 <b>Время:</b> {local_time_str()}"
         )
         try:
@@ -672,6 +823,7 @@ async def create_order_from_message(message, user_id, username, plan="forever", 
         except Exception as e:
             logger.error(f"Не смог уведомить админа: {e}")
     logger.info(f"Создан заказ {oid} chat_id={chat_id} plan={plan_key}")
+
 
 async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -691,10 +843,12 @@ async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         days=days,
     )
 
+
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["reply_to"] = None
     context.user_data["await_days"] = False
     await update.message.reply_text("Отменено.")
+
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -710,9 +864,9 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("<b>Аккаунты:</b>")
         for pid, data in list(bindings.items())[:30]:
             nick = data.get("nick") or "Unknown"
-            online_mark = "🟢" if online.get(pid) else "⚪"
+            online_mark = "🟢" if _player_online(pid) else "⚪"
             ban_mark = " 🚫" if pid in banned else ""
-            lines.append(f"{online_mark} <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+            lines.append(f"{online_mark} <b>{esc(nick)}</b> — <code>{esc(pid)}</code>{ban_mark}")
     else:
         lines.append("Нет привязанных аккаунтов.")
     await update.message.reply_text(
@@ -724,6 +878,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]),
     )
 
+
 async def admin_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if not is_admin(chat_id):
@@ -734,7 +889,7 @@ async def admin_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = []
     for pid, d in list(bindings.items())[:30]:
         nick = d.get("nick") or "Unknown"
-        online_mark = "🟢" if online.get(pid) else "⚪"
+        online_mark = "🟢" if _player_online(pid) else "⚪"
         ban_mark = "🚫 " if pid in banned else ""
         rows.append([InlineKeyboardButton(
             f"{online_mark} {ban_mark}{nick} ({pid})",
@@ -747,6 +902,7 @@ async def admin_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(rows),
     )
 
+
 async def admin_orders_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if not is_admin(chat_id):
@@ -757,10 +913,11 @@ async def admin_orders_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         for oid, o in list(orders.items())[-20:]:
             lines.append(
-                f"<code>{oid}</code> — {o.get('plan')} — {o.get('price_rub')} ₽ — "
-                f"<b>{o.get('status')}</b> — {o.get('nick')}"
+                f"<code>{oid}</code> — {esc(o.get('plan'))} — {esc(o.get('price_rub'))} ₽ — "
+                f"<b>{esc(o.get('status'))}</b> — {esc(o.get('nick'))}"
             )
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 async def admin_online(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -769,14 +926,15 @@ async def admin_online(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["<b>🟢 Онлайн сейчас</b>", "━━━━━━━━━━━━━━━━━━"]
     count = 0
     for pid, d in bindings.items():
-        if online.get(pid):
+        if _player_online(pid):
             count += 1
             nick = d.get("nick") or "Unknown"
             ban_mark = " 🚫" if pid in banned else ""
-            lines.append(f"🟢 <b>{nick}</b> — <code>{pid}</code>{ban_mark}")
+            lines.append(f"🟢 <b>{esc(nick)}</b> — <code>{esc(pid)}</code>{ban_mark}")
     if count == 0:
         lines.append("Никого нет онлайн.")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 def account_manage_keyboard(pid):
     rows = []
@@ -787,6 +945,7 @@ def account_manage_keyboard(pid):
     rows.append([InlineKeyboardButton("🗑 Отвязать", callback_data=f"admin_unlink:{pid}")])
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")])
     return InlineKeyboardMarkup(rows)
+
 
 def card_details_text(order):
     card_num = CARD_NUMBER.replace(" ", "")
@@ -809,6 +968,7 @@ def card_details_text(order):
         f"• Пришли <b>чек</b> и <b>свой игровой ID</b>\n\n"
         f"<i>Номер карты — только для перевода. Не сохраняй его.</i>"
     )
+
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -862,8 +1022,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.edit_message_text(
             f"<b>🧾 Заказ</b> <code>{oid}</code>\n"
-            f"📦 {order['plan']} — {order['price_rub']} ₽\n"
-            f"Статус: <b>{order['status']}</b>\n\n"
+            f"📦 {esc(order['plan'])} — {order['price_rub']} ₽\n"
+            f"Статус: <b>{esc(order['status'])}</b>\n\n"
             f"Выбери способ оплаты:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
@@ -887,8 +1047,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_bindings()
         await query.edit_message_text(
             f"<b>✅ Заказ {oid} подтверждён</b>\n"
-            f"👤 {order['nick']} — <code>{order['player_id']}</code>\n"
-            f"📦 {order['plan']} — {order['price_rub']} ₽",
+            f"👤 {esc(order['nick'])} — <code>{esc(order['player_id'])}</code>\n"
+            f"📦 {esc(order['plan'])} — {order['price_rub']} ₽",
             parse_mode="HTML",
         )
         try:
@@ -898,7 +1058,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"<b>✅ Оплата подтверждена!</b>\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
                     f"🆔 <b>Заказ:</b> <code>{oid}</code>\n"
-                    f"📦 <b>План:</b> {order['plan']}\n"
+                    f"📦 <b>План:</b> {esc(order['plan'])}\n"
                     f"💰 <b>Сумма:</b> {order['price_rub']} ₽\n\n"
                     f"Спасибо! Скрипт активирован."
                 ),
@@ -922,7 +1082,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_bindings()
         await query.edit_message_text(
             f"<b>❌ Заказ {oid} отклонён</b>\n"
-            f"👤 {order['nick']} — <code>{order['player_id']}</code>",
+            f"👤 {esc(order['nick'])} — <code>{esc(order['player_id'])}</code>",
             parse_mode="HTML",
         )
         try:
@@ -971,7 +1131,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows = []
         for pid, d in list(bindings.items())[:30]:
             nick = d.get("nick") or "Unknown"
-            online_mark = "🟢" if online.get(pid) else "⚪"
+            online_mark = "🟢" if _player_online(pid) else "⚪"
             ban_mark = "🚫 " if pid in banned else ""
             rows.append([InlineKeyboardButton(
                 f"{online_mark} {ban_mark}{nick} ({pid})",
@@ -995,13 +1155,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("❌ Аккаунт не найден.")
             return
         nick = d.get("nick") or "Unknown"
-        online_mark = "🟢 Онлайн" if online.get(pid) else "⚪ Оффлайн"
+        online_mark = "🟢 Онлайн" if _player_online(pid) else "⚪ Оффлайн"
         ban_mark = "🚫 Забанен" if pid in banned else "✅ Активен"
         await query.edit_message_text(
             f"<b>👤 Аккаунт</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 <b>ID:</b> <code>{pid}</code>\n"
-            f"👤 <b>Ник:</b> {nick}\n"
+            f"🆔 <b>ID:</b> <code>{esc(pid)}</code>\n"
+            f"👤 <b>Ник:</b> {esc(nick)}\n"
             f"📶 <b>Статус:</b> {online_mark}\n"
             f"🛡 <b>Бан:</b> {ban_mark}\n"
             f"💬 <b>Chat ID:</b> <code>{d.get('chat_id')}</code>",
@@ -1020,7 +1180,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with _status_cache_lock:
             _status_cache.pop(pid, None)
         await query.edit_message_text(
-            f"🚫 <b>Забанен</b> <code>{pid}</code>",
+            f"🚫 <b>Забанен</b> <code>{esc(pid)}</code>",
             parse_mode="HTML",
             reply_markup=account_manage_keyboard(pid),
         )
@@ -1036,7 +1196,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with _status_cache_lock:
             _status_cache.pop(pid, None)
         await query.edit_message_text(
-            f"✅ <b>Разбанен</b> <code>{pid}</code>",
+            f"✅ <b>Разбанен</b> <code>{esc(pid)}</code>",
             parse_mode="HTML",
             reply_markup=account_manage_keyboard(pid),
         )
@@ -1054,7 +1214,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with _status_cache_lock:
                 _status_cache.pop(pid, None)
         await query.edit_message_text(
-            f"🗑 <b>Отвязан</b> <code>{pid}</code>",
+            f"🗑 <b>Отвязан</b> <code>{esc(pid)}</code>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ Назад", callback_data="admin_all")],
@@ -1072,8 +1232,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             for oid, o in list(orders.items())[-20:]:
                 lines.append(
-                    f"<code>{oid}</code> — {o.get('plan')} — {o.get('price_rub')} ₽ — "
-                    f"<b>{o.get('status')}</b> — {o.get('nick')}"
+                    f"<code>{oid}</code> — {esc(o.get('plan'))} — {esc(o.get('price_rub'))} ₽ — "
+                    f"<b>{esc(o.get('status'))}</b> — {esc(o.get('nick'))}"
                 )
         await query.edit_message_text(
             "\n".join(lines),
@@ -1171,7 +1331,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pid = found[0][0]
                 await query.edit_message_text(
                     f"<b>⚙️ Настройки уведомлений</b>\n"
-                    f"👤 <b>{found[0][1].get('nick') or 'Unknown'}</b> — <code>{pid}</code>\n\n"
+                    f"👤 <b>{esc(found[0][1].get('nick') or 'Unknown')}</b> — <code>{esc(pid)}</code>\n\n"
                     f"Нажми, чтобы включить/выключить:",
                     parse_mode="HTML",
                     reply_markup=settings_keyboard(pid),
@@ -1215,7 +1375,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             d = bindings[pid]
             await query.edit_message_text(
                 f"<b>⚙️ Настройки уведомлений</b>\n"
-                f"👤 <b>{d.get('nick') or 'Unknown'}</b> — <code>{pid}</code>\n\n"
+                f"👤 <b>{esc(d.get('nick') or 'Unknown')}</b> — <code>{esc(pid)}</code>\n\n"
                 f"Нажми, чтобы включить/выключить:",
                 parse_mode="HTML",
                 reply_markup=settings_keyboard(pid),
@@ -1242,6 +1402,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_bindings()
         await query.edit_message_reply_markup(reply_markup=settings_keyboard(pid))
         return
+
 
 async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
@@ -1299,7 +1460,7 @@ async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_T
                         text=(
                             f"<b>💬 Сообщение от разработчика</b>\n"
                             f"━━━━━━━━━━━━━━━━━━\n"
-                            f"{text}"
+                            f"{esc(text)}"
                         ),
                         parse_mode="HTML",
                     )
@@ -1311,15 +1472,33 @@ async def bottom_buttons_handler(update: Update, context: ContextTypes.DEFAULT_T
                     await update.message.reply_text(f"❌ Ошибка: {e}")
                 context.user_data["reply_to"] = None
 
+
 app = Flask(__name__)
+
 
 @app.route("/")
 def home():
     return "Bot is running", 200
 
+
 @app.route("/health")
 def health():
     return "OK", 200
+
+
+@app.route("/diag")
+def diag():
+    """Диагностика: сколько привязано, кто онлайн, сколько заявок на статистику ждёт."""
+    expire_stat_requests()
+    with _pending_lock:
+        pending = list(pending_stat_requests.keys())
+    return jsonify({
+        "bindings": len(bindings),
+        "online": [pid for pid in bindings.keys() if _player_online(pid)],
+        "pending_stats": pending,
+        "redis": bool(UPSTASH_URL and UPSTASH_TOKEN),
+    }), 200
+
 
 @app.route("/status", methods=["GET"])
 def status():
@@ -1337,6 +1516,7 @@ def status():
     with _status_cache_lock:
         _status_cache[player_id] = {"bound": bound, "ts": now}
     return jsonify({"bound": bound}), 200
+
 
 @app.route("/heartbeat", methods=["POST"])
 def heartbeat():
@@ -1356,11 +1536,14 @@ def heartbeat():
         left_notified.discard(player_id)
         logger.info(f"Heartbeat: player_id={player_id} снова онлайн")
 
-    pending = []
+    # заявки на статистику могут лежать в Redis (переживают перезапуск/несколько инстансов)
+    _load_pending_from_redis()
     expire_stat_requests()
-    for req_id, req in list(pending_stat_requests.items()):
-        if req["player_id"] == player_id:
-            pending.append(req_id)
+    pending = []
+    with _pending_lock:
+        for req_id, req in list(pending_stat_requests.items()):
+            if req.get("player_id") == player_id:
+                pending.append(req_id)
 
     nick = data.get("nick")
     if nick and player_id in bindings:
@@ -1369,40 +1552,66 @@ def heartbeat():
             save_bindings()
             logger.info(f"Обновлён ник для player_id={player_id}: {nick}")
 
+    if pending:
+        logger.info(f"Heartbeat: player_id={player_id} забирает заявки на статистику: {pending}")
     return jsonify({"ok": True, "pending_stats": pending}), 200
+
 
 @app.route("/stat_response", methods=["POST"])
 def stat_response():
     data = request.get_json(silent=True) or {}
-    req_id = data.get("request_id", "")
+    req_id = str(data.get("request_id", ""))
     player_id = str(data.get("player_id", ""))
     fs = format_num(data.get("fs", 0))
     bt = format_num(data.get("bt", 0))
     pp = format_num(data.get("pp", 0))
 
-    req = pending_stat_requests.pop(req_id, None)
+    # подтягиваем заявки из Redis и ищем нужную (по request_id, иначе — самая старая для этого игрока)
+    _load_pending_from_redis()
+    req = None
+    with _pending_lock:
+        req = pending_stat_requests.pop(req_id, None)
+        if req is None and player_id:
+            candidates = [
+                (rid, r) for rid, r in pending_stat_requests.items()
+                if r.get("player_id") == player_id
+            ]
+            if candidates:
+                candidates.sort(key=lambda pair: pair[1].get("ts", 0))
+                rid, req = candidates[0]
+                pending_stat_requests.pop(rid, None)
+                logger.warning(
+                    f"stat_response: request_id={req_id!r} не найден, сматчил по player_id={player_id} -> {rid}"
+                )
+    _save_pending_to_redis()
+
     logger.info(
         f"stat_response: fs={fs} bt={bt} pp={pp} "
-        f"(raw: {data.get('fs')}, {data.get('bt')}, {data.get('pp')})"
+        f"(raw: {data.get('fs')}, {data.get('bt')}, {data.get('pp')}, player_id={player_id})"
     )
     if not req:
         return jsonify({"error": "unknown request_id"}), 404
 
     chat_id = req["chat_id"]
-    nick = (bindings.get(player_id) or {}).get("nick", "Unknown")
+    pid = req.get("player_id") or player_id
+    nick = (bindings.get(pid) or {}).get("nick", "Unknown")
 
     text = (
         f"<b>📊 Статистика игрока</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Ник:</b> {nick}\n"
-        f"🆔 <b>ID:</b> <code>{player_id}</code>\n\n"
-        f"💪 <b>Fist Strength (FS):</b> <code>{fs}</code>\n"
-        f"🛡️ <b>Body Toughness (BT):</b> <code>{bt}</code>\n"
-        f"🔮 <b>Psychic Power (PP):</b> <code>{pp}</code>\n"
+        f"👤 <b>Ник:</b> {esc(nick)}\n"
+        f"🆔 <b>ID:</b> <code>{esc(pid)}</code>\n\n"
+        f"💪 <b>Fist Strength (FS):</b> <code>{esc(fs)}</code>\n"
+        f"🛡️ <b>Body Toughness (BT):</b> <code>{esc(bt)}</code>\n"
+        f"🔮 <b>Psychic Power (PP):</b> <code>{esc(pp)}</code>\n"
         f"🕒 <b>Время:</b> {local_time_str()}"
     )
-    send_telegram_message(chat_id, text)
+    ok = send_telegram_message(chat_id, text)
+    if not ok:
+        logger.error(f"stat_response: не удалось отправить сообщение chat_id={chat_id}")
+        return jsonify({"error": "telegram send failed"}), 500
     return jsonify({"ok": True}), 200
+
 
 @app.route("/event", methods=["POST"])
 def event():
@@ -1428,6 +1637,7 @@ def event():
     else:
         return jsonify({"error": "failed to send"}), 500
 
+
 def watchdog_loop():
     logger.info(f"Watchdog запущен (timeout={HEARTBEAT_TIMEOUT}s, interval={WATCHDOG_INTERVAL}s)")
     while True:
@@ -1445,15 +1655,19 @@ def watchdog_loop():
                             f"Watchdog: player_id={player_id} пропал "
                             f"(last seen {now - ts:.1f}s ago, timeout={HEARTBEAT_TIMEOUT}s)"
                         )
+            expire_stat_requests()
         except Exception as e:
             logger.error(f"Ошибка watchdog: {e}")
+
 
 def run_flask():
     logger.info(f"Flask сервер запущен на порту {PORT}")
     app.run(host="0.0.0.0", port=PORT, use_reloader=False, threaded=True)
 
+
 if __name__ == "__main__":
     load_bindings()
+    _load_pending_from_redis()
 
     threading.Thread(target=watchdog_loop, daemon=True).start()
     threading.Thread(target=run_flask, daemon=True).start()
